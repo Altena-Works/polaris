@@ -4515,10 +4515,10 @@ fn abbreviate_home_collapses_a_path_under_home_to_a_tilde() {
     let prev = std::env::var_os("HOME");
     // SAFETY: serialized by `HOME_LOCK`; restored before the guard drops.
     unsafe {
-        std::env::set_var("HOME", "/Users/kn");
+        std::env::set_var("HOME", "/Users/example");
     }
 
-    let short = abbreviate_home(std::path::Path::new("/Users/kn/File/projects/polaris"));
+    let short = abbreviate_home(std::path::Path::new("/Users/example/File/projects/polaris"));
 
     match prev {
         Some(p) => unsafe { std::env::set_var("HOME", p) },
@@ -4533,7 +4533,7 @@ fn abbreviate_home_leaves_a_path_outside_home_unchanged() {
     let prev = std::env::var_os("HOME");
     // SAFETY: serialized by `HOME_LOCK`; restored before the guard drops.
     unsafe {
-        std::env::set_var("HOME", "/Users/kn");
+        std::env::set_var("HOME", "/Users/example");
     }
 
     let unchanged = abbreviate_home(std::path::Path::new("/var/other/place"));
