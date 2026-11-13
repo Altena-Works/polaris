@@ -291,7 +291,7 @@ mod windows {
         Ok(handle)
     }
 
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
     pub struct WindowsFileIdentity {
         volume: u64,
         file_id: [u8; 16],
@@ -1706,13 +1706,20 @@ mod windows {
             let name = component(target)?;
             file.revalidate()?;
             self.revalidate()?;
+            if !Arc::ptr_eq(&file.parent.0, &self.guard.root.directory.0) {
+                return Err(AuthError::Protection);
+            }
             let offset = std::mem::offset_of!(NameInformation, file_name);
             let size = offset + (name.len() - 1) * 2;
             let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
             let info = buffer.as_mut_ptr().cast::<NameInformation>();
             unsafe {
                 (*info).flags = flags;
-                (*info).root_directory = self.guard.root.directory.as_raw_handle();
+                // Both callers retain a source handle without DELETE sharing,
+                // so its parent cannot change during this same-directory call.
+                // Native simple-name renames/links use a NULL RootDirectory;
+                // no pathname lookup or current-directory fallback occurs.
+                (*info).root_directory = null_mut();
                 (*info).file_name_length = ((name.len() - 1) * 2) as u32;
                 std::ptr::copy_nonoverlapping(
                     name.as_ptr(),
@@ -1737,7 +1744,7 @@ mod windows {
             if source == target {
                 return Err(AuthError::Protection);
             }
-            let source_file = self.pinned_file(source, false, false, true, true)?;
+            let source_file = self.pinned_file(source, false, false, true, false)?;
             if legacy_identity(source_file.handle.as_raw_handle())?.2 != 1 {
                 return Err(AuthError::Protection);
             }
@@ -1797,6 +1804,53 @@ mod windows {
                     self.revalidate()
                 }
                 _ => Err(AuthError::Protection),
+            }
+        }
+
+        /// Remove the exact confirmed file version. The DELETE handle excludes
+        /// writers and movers through the entire native operation.
+        /// Unlike staging cleanup, this never admits a two-link object.
+        pub fn unlink_file_exact_version(
+            &self,
+            name: &OsStr,
+            expected: (WindowsFileIdentity, u64, i64, i64),
+        ) -> Result<(), AuthError> {
+            self.revalidate()?;
+            let handle = relative_shared(
+                &self.guard.root.directory,
+                name,
+                false,
+                false,
+                READ_ACCESS | 0x10000,
+                null_mut(),
+                FILE_SHARE_READ, // No writable or DELETE-capable peer handles.
+            )?;
+            let mut pinned = WindowsPinnedFile::new(&self.guard.root.directory, handle)?;
+            pinned.private_guard = Some((
+                self.guard.root.directory.clone(),
+                self.guard.root.user.clone(),
+            ));
+            let file = self.family_file(name, pinned)?;
+            if file.version()? != expected {
+                return Err(AuthError::Denied("stale_credential_store".into()));
+            }
+            let delete: u8 = 1;
+            let mut status = unsafe { zeroed() };
+            nt_result(unsafe {
+                NtSetInformationFile(
+                    file.pin.file.handle.as_raw_handle(),
+                    &mut status,
+                    (&delete as *const u8).cast(),
+                    1,
+                    13,
+                )
+            })?;
+            drop(file);
+            match self.open_file(name, false, false) {
+                Err(AuthError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.revalidate()
+                }
+                _ => Err(AuthError::RecoveryRequired),
             }
         }
         fn require_local_link(

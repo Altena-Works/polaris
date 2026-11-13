@@ -21,6 +21,8 @@ pub mod protection;
 pub mod quota;
 pub mod store;
 pub mod token;
+#[cfg(windows)]
+pub mod windows_store;
 
 use std::{ffi::OsStr, path::Path};
 

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::AuthError;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Stored {
     key: String,
@@ -73,19 +73,46 @@ pub fn load_from(path: &Path) -> Result<Option<String>, AuthError> {
 }
 
 // Do not resolve a home or touch a store without a native private-storage owner.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn default_path() -> Result<PathBuf, AuthError> {
     Err(AuthError::Protection)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn save_to(_path: &Path, _key: &str) -> Result<(), AuthError> {
     Err(AuthError::Protection)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn load_from(_path: &Path) -> Result<Option<String>, AuthError> {
     Err(AuthError::Protection)
+}
+
+#[cfg(windows)]
+pub fn default_path() -> Result<PathBuf, AuthError> {
+    crate::windows_store::default_path(crate::windows_store::Store::ApiKey)
+}
+
+#[cfg(windows)]
+pub fn save_to(path: &Path, key: &str) -> Result<(), AuthError> {
+    crate::windows_store::save(
+        crate::windows_store::Store::ApiKey,
+        path,
+        &Stored {
+            key: key.to_owned(),
+        },
+        "could not serialize the API key",
+    )
+}
+
+#[cfg(windows)]
+pub fn load_from(path: &Path) -> Result<Option<String>, AuthError> {
+    crate::windows_store::load::<Stored>(
+        crate::windows_store::Store::ApiKey,
+        path,
+        "could not parse the API key",
+    )
+    .map(|value| value.map(|stored| stored.key))
 }
 
 #[cfg(all(test, windows))]

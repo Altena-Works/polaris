@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::AuthError;
 
 /// Deliberately no `Debug`: a stray `{:?}` must not print the key.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
@@ -72,19 +72,46 @@ pub fn load_jev_from(path: &Path) -> Result<Option<String>, AuthError> {
     Ok(Some(stored.jev).filter(|key| !key.is_empty()))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn default_path() -> Result<PathBuf, AuthError> {
     Err(AuthError::Protection)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn save_jev_to(_path: &Path, _key: &str) -> Result<(), AuthError> {
     Err(AuthError::Protection)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn load_jev_from(_path: &Path) -> Result<Option<String>, AuthError> {
     Err(AuthError::Protection)
+}
+
+#[cfg(windows)]
+pub fn default_path() -> Result<PathBuf, AuthError> {
+    crate::windows_store::default_path(crate::windows_store::Store::DecisionKey)
+}
+
+#[cfg(windows)]
+pub fn save_jev_to(path: &Path, key: &str) -> Result<(), AuthError> {
+    crate::windows_store::save(
+        crate::windows_store::Store::DecisionKey,
+        path,
+        &Stored {
+            jev: key.to_owned(),
+        },
+        "could not serialize the decider key",
+    )
+}
+
+#[cfg(windows)]
+pub fn load_jev_from(path: &Path) -> Result<Option<String>, AuthError> {
+    crate::windows_store::load::<Stored>(
+        crate::windows_store::Store::DecisionKey,
+        path,
+        "could not parse the decider key file",
+    )
+    .map(|value| value.map(|stored| stored.jev).filter(|key| !key.is_empty()))
 }
 
 #[cfg(all(test, unix))]

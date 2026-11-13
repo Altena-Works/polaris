@@ -17,7 +17,7 @@ pub fn default_path() -> Result<PathBuf, AuthError> {
 }
 
 /// A native private-storage owner is required before resolving a default path.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn default_path() -> Result<PathBuf, AuthError> {
     Err(AuthError::Protection)
 }
@@ -93,11 +93,18 @@ pub fn delete_at(path: &Path) -> Result<bool, AuthError> {
 /// Credential bytes are never copied into a preview or receipt.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct CredentialIdentity {
+    #[cfg(not(windows))]
     device: u64,
+    #[cfg(not(windows))]
     inode: u64,
+    #[cfg(not(windows))]
     bytes: u64,
+    #[cfg(not(windows))]
     changed_seconds: i64,
+    #[cfg(not(windows))]
     changed_nanoseconds: i64,
+    #[cfg(windows)]
+    windows: crate::windows_store::WindowsCredentialVersion,
 }
 
 #[cfg(unix)]
@@ -144,29 +151,69 @@ pub fn delete_exact(path: &Path, expected: &CredentialIdentity) -> Result<(), Au
 }
 
 // Do not inspect paths or credential bytes without a native private-storage owner.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn save_to(_path: &Path, _c: &Credentials) -> Result<(), AuthError> {
     Err(AuthError::Protection)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn load_from(_path: &Path) -> Result<Option<Credentials>, AuthError> {
     Err(AuthError::Protection)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn delete_at(_path: &Path) -> Result<bool, AuthError> {
     Err(AuthError::Protection)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn credential_identity(_path: &Path) -> Result<Option<CredentialIdentity>, AuthError> {
     Err(AuthError::Protection)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn delete_exact(_path: &Path, _expected: &CredentialIdentity) -> Result<(), AuthError> {
     Err(AuthError::Protection)
+}
+
+#[cfg(windows)]
+pub fn default_path() -> Result<PathBuf, AuthError> {
+    crate::windows_store::default_path(crate::windows_store::Store::Credentials)
+}
+
+#[cfg(windows)]
+pub fn save_to(path: &Path, credentials: &Credentials) -> Result<(), AuthError> {
+    crate::windows_store::save(
+        crate::windows_store::Store::Credentials,
+        path,
+        credentials,
+        "could not serialize credentials",
+    )
+}
+
+#[cfg(windows)]
+pub fn load_from(path: &Path) -> Result<Option<Credentials>, AuthError> {
+    crate::windows_store::load(
+        crate::windows_store::Store::Credentials,
+        path,
+        "could not parse credentials",
+    )
+}
+
+#[cfg(windows)]
+pub fn delete_at(path: &Path) -> Result<bool, AuthError> {
+    crate::windows_store::delete(path, None)
+}
+
+#[cfg(windows)]
+pub fn credential_identity(path: &Path) -> Result<Option<CredentialIdentity>, AuthError> {
+    crate::windows_store::version(path)
+        .map(|version| version.map(|windows| CredentialIdentity { windows }))
+}
+
+#[cfg(windows)]
+pub fn delete_exact(path: &Path, expected: &CredentialIdentity) -> Result<(), AuthError> {
+    crate::windows_store::delete(path, Some(&expected.windows)).map(|_| ())
 }
 
 #[cfg(all(test, windows))]
@@ -187,12 +234,15 @@ mod windows_tests {
             account_id: "dummy-account".into(),
             expires_at: None,
         };
+        let private_path = dir.path().join("identity-fixture");
+        let _private = crate::protection::WindowsPrivateRoot::create_new(&private_path).unwrap();
+        let private =
+            crate::protection::WindowsFamilyDirectory::open_existing(&private_path).unwrap();
+        let file = private
+            .open_file(std::ffi::OsStr::new("sample"), true, true)
+            .unwrap();
         let identity = CredentialIdentity {
-            device: 1,
-            inode: 2,
-            bytes: 3,
-            changed_seconds: 4,
-            changed_nanoseconds: 5,
+            windows: crate::windows_store::WindowsCredentialVersion::of(&file).unwrap(),
         };
 
         assert!(matches!(default_path(), Err(AuthError::Protection)));
