@@ -164,6 +164,11 @@ impl C10CompositeBlockerV1 {
         }
         lease.verify(state).map_err(windows_invalid)?;
         windows_require_absent(&state_pin)?;
+        let intent = crate::apply_intent::ApplyIntentIdleReadV1::inspect(state, lease)
+            .map_err(|_| C10CompositeErrorV1::Blocked)?;
+        intent
+            .require_idle()
+            .map_err(|_| C10CompositeErrorV1::Blocked)?;
         let management =
             crate::management_effect::ManagementEffectStoreV1::inspect_open_with_read_lease(
                 &project, state, lease,
@@ -188,6 +193,9 @@ impl C10CompositeBlockerV1 {
             }
         };
         windows_require_absent(&state_pin)?;
+        intent
+            .require_idle()
+            .map_err(|_| C10CompositeErrorV1::Blocked)?;
         if let ManagementEffectInspectOpenV1::Present(value) = &management {
             value.verify_read_snapshot().map_err(windows_invalid)?;
         }
@@ -208,12 +216,10 @@ fn windows_invalid<E>(_: E) -> C10CompositeErrorV1 {
 #[cfg(windows)]
 fn windows_require_absent(state: &polaris_auth::protection::WindowsFamilyDirectory) -> Result<()> {
     // Direct native lookup also closes case-folding and file-vs-directory aliases.
-    for name in ["sync", "apply-intents-v1"] {
-        match state.child(std::ffi::OsStr::new(name), false) {
-            Err(polaris_auth::AuthError::Io(error))
-                if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err(C10CompositeErrorV1::Blocked),
+    match state.child(std::ffi::OsStr::new("sync"), false) {
+        Err(polaris_auth::AuthError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
         }
+        _ => return Err(C10CompositeErrorV1::Blocked),
     }
     state.revalidate().map_err(|_| C10CompositeErrorV1::Invalid)
 }

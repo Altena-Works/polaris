@@ -10,6 +10,8 @@ pub mod account_change;
 pub mod mcp_change;
 #[cfg(unix)]
 pub mod memory_change;
+#[cfg(windows)]
+pub mod startup;
 mod store;
 #[cfg(all(test, unix))]
 pub(crate) use store::generation::{

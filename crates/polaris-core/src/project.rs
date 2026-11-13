@@ -306,6 +306,7 @@ mod windows_m1_tests {
     }
 }
 
+#[cfg(not(windows))]
 fn state_dir_at(storage_root: &Path, cwd: &Path) -> std::io::Result<PathBuf> {
     let root = resolve_root(cwd);
     let id = project_id(&root);
@@ -319,6 +320,12 @@ fn state_dir_at(storage_root: &Path, cwd: &Path) -> std::io::Result<PathBuf> {
     }
     builder.create(&dir)?;
     Ok(dir)
+}
+
+#[cfg(windows)]
+fn state_dir_at(storage_root: &Path, cwd: &Path) -> std::io::Result<PathBuf> {
+    crate::project_mutation::ProjectMutationOwnerV1::windows_state_directory(cwd, storage_root)
+        .map_err(std::io::Error::other)
 }
 
 /// The project's state directory. By default this is
@@ -551,6 +558,7 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn default_storage_paths_remain_under_home() {
         let home = tempfile::tempdir().expect("temp directory");
@@ -569,6 +577,7 @@ mod tests {
         assert!(sessions.is_dir());
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn explicit_data_dir_contains_state_and_sessions_without_changing_home() {
         let home = tempfile::tempdir().expect("temp directory");

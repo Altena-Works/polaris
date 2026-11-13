@@ -20,7 +20,7 @@ type Layout = (Arc<WindowsFamilyDirectory>, Vec<String>, usize);
 struct FilePin {
     file: WindowsFamilyFile,
     version: Version,
-    bytes: Vec<u8>,
+    hash: Hash,
 }
 #[derive(Debug)]
 pub(super) struct Proof {
@@ -96,8 +96,10 @@ fn verify_files(
         let named = directory
             .open_file(OsStr::new(name), false, false)
             .map_err(error)?;
+        let (version, body) = bytes(&pin.file, pin.version.1)?;
         if named.version()? != pin.version
-            || bytes(&pin.file, pin.version.1)? != (pin.version, pin.bytes.clone())
+            || version != pin.version
+            || Hash::digest(&body) != pin.hash
         {
             return Err(ApplyIntentError::Invalid("intent snapshot changed"));
         }
@@ -121,6 +123,114 @@ struct Reader {
     layout: Vec<Layout>,
     files: RefCell<BTreeMap<String, Arc<FilePin>>>,
 }
+
+/// Only a read admission: no writer or source-apply capability is exposed.
+pub(crate) struct ApplyIntentIdleReadV1<'a> {
+    state_path: std::path::PathBuf,
+    state: Arc<WindowsFamilyDirectory>,
+    root: Option<Arc<WindowsFamilyDirectory>>,
+    lease: ProjectReadLeaseV1<'a>,
+}
+impl<'a> ApplyIntentIdleReadV1<'a> {
+    pub(crate) fn inspect(state: &Path, lease: ProjectReadLeaseV1<'a>) -> Result<Self> {
+        crate::windows_fs::verify_store_entry(state)?;
+        lease
+            .verify(state)
+            .map_err(|_| ApplyIntentError::Invalid("native project read lease"))?;
+        let state_pin = Arc::new(WindowsFamilyDirectory::open_existing(state).map_err(error)?);
+        let root = Self::optional_root(&state_pin)?;
+        let result = Self {
+            state_path: state.into(),
+            state: state_pin,
+            root,
+            lease,
+        };
+        result.verify()?;
+        Ok(result)
+    }
+    fn optional_root(
+        state: &WindowsFamilyDirectory,
+    ) -> Result<Option<Arc<WindowsFamilyDirectory>>> {
+        match state.child(OsStr::new("apply-intents-v1"), false) {
+            Ok(root) => Ok(Some(Arc::new(root))),
+            Err(AuthError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(error(e)),
+        }
+    }
+    fn verify(&self) -> Result<()> {
+        crate::windows_fs::verify_store_entry(&self.state_path)?;
+        self.lease
+            .verify(&self.state_path)
+            .map_err(|_| ApplyIntentError::Invalid("native project read lease changed"))?;
+        self.state.revalidate().map_err(error)?;
+        let current = Self::optional_root(&self.state)?;
+        match (&self.root, current) {
+            (None, None) => Ok(()),
+            (Some(root), Some(current)) if root.identity() == current.identity() => {
+                root.revalidate().map_err(error)?;
+                if names(root, 3)? != ["active", "archive", "staging"] {
+                    return Err(ApplyIntentError::Invalid("intent root layout"));
+                }
+                for name in ["active", "archive", "staging"] {
+                    root.child(OsStr::new(name), false).map_err(error)?;
+                }
+                Ok(())
+            }
+            _ => Err(ApplyIntentError::Invalid("intent namespace changed")),
+        }
+    }
+    pub(crate) fn require_idle(&self) -> Result<()> {
+        self.verify()?;
+        let Some(root) = &self.root else {
+            return self.verify();
+        };
+        let staging = root.child(OsStr::new("staging"), false).map_err(error)?;
+        let active = root.child(OsStr::new("active"), false).map_err(error)?;
+        if !names(&staging, 1)?.is_empty() || !names(&active, 1)?.is_empty() {
+            return Err(ApplyIntentError::Invalid("unfinished apply intent"));
+        }
+        let archive = Arc::new(root.child(OsStr::new("archive"), false).map_err(error)?);
+        let keys = names(&archive, 65_536)?;
+        let mut readers = Vec::new();
+        for key in &keys {
+            let digest =
+                Hash::from_hex(key).map_err(|_| ApplyIntentError::Invalid("archive key"))?;
+            nonzero(digest)?;
+            let directory = Arc::new(archive.child(OsStr::new(key), false).map_err(error)?);
+            let entries = names(&directory, 18)?;
+            let reader = Reader {
+                ancestors: vec![
+                    self.state.clone(),
+                    root.clone(),
+                    archive.clone(),
+                    directory.clone(),
+                ],
+                layout: vec![(directory, entries, 18)],
+                files: RefCell::new(BTreeMap::new()),
+            };
+            let inspected = inspect_intent_directory(&reader, true)?;
+            if inspected.descriptor().operation_key != digest {
+                return Err(ApplyIntentError::Invalid("archive key binding"));
+            }
+            // Keep full native pins and hashes, rather than duplicate artifact
+            // bodies, until the complete archive census has been revalidated.
+            readers.push(reader);
+        }
+        for reader in &readers {
+            reader.verify()?;
+        }
+        archive.revalidate().map_err(error)?;
+        active.revalidate().map_err(error)?;
+        staging.revalidate().map_err(error)?;
+        if names(&archive, 65_536)? != keys
+            || !names(&active, 1)?.is_empty()
+            || !names(&staging, 1)?.is_empty()
+        {
+            return Err(ApplyIntentError::Invalid("intent census changed"));
+        }
+        self.verify()
+    }
+}
 impl IntentArtifacts for Reader {
     fn names(&self, maximum: Option<usize>) -> Result<Vec<String>> {
         names(
@@ -139,10 +249,10 @@ impl IntentArtifacts for Reader {
         let pin = Arc::new(FilePin {
             file,
             version,
-            bytes: body.clone(),
+            hash: Hash::digest(&body),
         });
         if let Some(previous) = self.files.borrow_mut().insert(name.into(), pin)
-            && (previous.version != version || previous.bytes != body)
+            && (previous.version != version || previous.hash != Hash::digest(&body))
         {
             return Err(ApplyIntentError::Invalid("repeated intent read changed"));
         }
@@ -342,6 +452,26 @@ mod tests {
                 .is_none()
         );
         assert!(!state.join("apply-intents-v1").exists());
+    }
+    #[test]
+    fn windows_intent_reader_idle_detects_late_namespace() {
+        let (state, owner) = fixture();
+        let lease = owner.try_activity().unwrap();
+        let read =
+            ApplyIntentIdleReadV1::inspect(&state, ProjectReadLeaseV1::Activity(&lease)).unwrap();
+        read.require_idle().unwrap();
+        assert!(!state.join("apply-intents-v1").exists());
+        // Deliberately introduce a fixture artifact outside the owner protocol.
+        let parent = WindowsFamilyDirectory::open_existing(&state).unwrap();
+        let root = parent.child("apply-intents-v1".as_ref(), true).unwrap();
+        for name in ["active", "archive", "staging"] {
+            root.child(name.as_ref(), true).unwrap();
+        }
+        assert!(read.require_idle().is_err());
+        ApplyIntentIdleReadV1::inspect(&state, ProjectReadLeaseV1::Activity(&lease))
+            .unwrap()
+            .require_idle()
+            .unwrap();
     }
     #[test]
     fn windows_intent_reader_canonical_bytes_and_native_snapshot() {

@@ -660,23 +660,41 @@ impl ProjectMutationOwnerV1 {
     /// The same project-wide writer. Create only private state beneath the
     /// configured data root; existing loose state is refused, never repaired.
     pub fn for_project(project_root: &Path) -> Result<Self, ProjectMutationError> {
+        Self::for_project_at_data_root(project_root, &crate::project::storage_root_from_env()?)
+    }
+
+    pub(crate) fn windows_state_directory(
+        project_root: &Path,
+        data_root: &Path,
+    ) -> Result<PathBuf, ProjectMutationError> {
+        let owner = Self::for_project_at_data_root(project_root, data_root)?;
+        owner
+            .store_root
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or(ProjectMutationError::InvalidStore(owner.store_root))
+    }
+
+    fn for_project_at_data_root(
+        project_root: &Path,
+        data_path: &Path,
+    ) -> Result<Self, ProjectMutationError> {
         windows_entry_admission()?;
         let original = WindowsPinnedDirectory::open_existing(project_root)
             .map_err(|error| windows_error(error, project_root))?;
         let project_path = crate::project::resolve_root(project_root);
         let project = WindowsPinnedDirectory::open_existing(&project_path)
             .map_err(|error| windows_error(error, &project_path))?;
-        let data_path = crate::project::storage_root_from_env()?;
-        let private = windows_private_root(&data_path)?;
-        let data = WindowsFamilyDirectory::open_existing(&data_path)
-            .map_err(|error| windows_error(error, &data_path))?;
+        let private = windows_private_root(data_path)?;
+        let data = WindowsFamilyDirectory::open_existing(data_path)
+            .map_err(|error| windows_error(error, data_path))?;
         if data.identity() != private.identity() {
-            return Err(ProjectMutationError::InvalidStore(data_path));
+            return Err(ProjectMutationError::InvalidStore(data_path.to_owned()));
         }
-        let states = windows_private_child(&data, "state", &data_path)?;
+        let states = windows_private_child(&data, "state", data_path)?;
         let id = crate::project::project_id(&project_path);
-        let state = windows_private_child(&states, &id, &data_path)?;
-        let lease_root = windows_private_child(&state, "rewind-workspace", &data_path)?;
+        let state = windows_private_child(&states, &id, data_path)?;
+        let lease_root = windows_private_child(&state, "rewind-workspace", data_path)?;
         let path = data_path.join("state").join(id).join("rewind-workspace");
         let mut owner = Self::at_store_root(&path)?;
         // The file is durable before the directory entries and their ancestors.

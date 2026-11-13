@@ -14,6 +14,8 @@ use std::path::Path;
 #[cfg(windows)]
 #[path = "apply_intent/windows.rs"]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::ApplyIntentIdleReadV1;
 
 pub(crate) mod generic_join;
 
