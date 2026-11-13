@@ -1,6 +1,35 @@
 //! Windows filesystem primitives remain private until owner integration.
 //! The shared implementation lives in auth protection to avoid a reverse dependency.
 
+/// Host entry admission is independent of the caller's data-root selector.
+/// A production library never accepts a fixture root as entry authority.
+pub(crate) fn verify_store_entry(data_root: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(root) = std::env::var_os("POLARIS_WINDOWS_STORAGE_TEST_ROOT") {
+        let unavailable = || {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unadmitted Windows storage",
+            )
+        };
+        let root = std::path::PathBuf::from(root)
+            .canonicalize()
+            .map_err(|_| unavailable())?;
+        let selected = data_root.canonicalize().map_err(|_| unavailable())?;
+        if selected.starts_with(root) {
+            return Ok(());
+        }
+        return Err(unavailable());
+    }
+    let _ = data_root;
+    polaris_mcp::entry_gate::verify_current_entry().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unadmitted Windows storage",
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use polaris_auth::AuthError;

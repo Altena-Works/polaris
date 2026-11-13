@@ -517,12 +517,23 @@ pub struct ConversationStore {
     directory: PathBuf,
     project_id: String,
     session_id: String,
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     windows: Option<WindowsConversationStore>,
 }
 
 impl ConversationStore {
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
+    fn write_workspace_head_binding(
+        &self,
+        _expected: &ConversationSnapshot,
+        _manifest_id: &str,
+        _pending_repair: bool,
+    ) -> io::Result<()> {
+        self.windows()?.verify()?;
+        Err(windows_unsupported())
+    }
+
+    #[cfg(windows)]
     pub fn create(data_root: &Path, state: ConversationStateV2) -> io::Result<Self> {
         state.validate()?;
         windows_state_admission(&state)?;
@@ -547,7 +558,7 @@ impl ConversationStore {
         })
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(crate) fn open_with_reader(
         data_root: &Path,
         project_id: &str,
@@ -567,13 +578,14 @@ impl ConversationStore {
         Ok(store)
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     fn windows(&self) -> io::Result<&WindowsConversationStore> {
         self.windows.as_ref().ok_or_else(windows_unsupported)
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub fn lock(&self) -> io::Result<LockedConversation<'_>> {
+        self.windows()?.verify()?;
         let file = self
             .windows()?
             .directory
@@ -618,7 +630,7 @@ impl ConversationStore {
             session_id: state.session_id,
         })
     }
-    #[cfg(all(not(unix), not(all(test, windows))))]
+    #[cfg(all(not(unix), not(windows)))]
     pub fn create(_data_root: &Path, _state: ConversationStateV2) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -653,7 +665,7 @@ impl ConversationStore {
         Ok(store)
     }
 
-    #[cfg(all(not(unix), not(all(test, windows))))]
+    #[cfg(all(not(unix), not(windows)))]
     pub(crate) fn open_with_reader(
         _data_root: &Path,
         _project_id: &str,
@@ -671,7 +683,7 @@ impl ConversationStore {
     pub fn rewind_branch_metadata(&self) -> io::Result<Option<RewindBranchMetadataV1>> {
         self.rewind_branch_metadata_with_reader(&mut |path| fs::read(path))
     }
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub(crate) fn rewind_branch_metadata_with_reader(
         &self,
         read: &mut impl FnMut(&Path) -> io::Result<Vec<u8>>,
@@ -692,23 +704,22 @@ impl ConversationStore {
         validate_rewind_branch_metadata(&metadata)?;
         Ok(Some(metadata))
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(crate) fn rewind_branch_metadata_with_reader(
         &self,
         _read: &mut impl FnMut(&Path) -> io::Result<Vec<u8>>,
     ) -> io::Result<Option<RewindBranchMetadataV1>> {
-        self.windows()?.require_absent("rewind-branch-v1.json")?;
-        Ok(None)
+        self.windows()?.branch_metadata()
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub fn workspace_head_binding(&self) -> io::Result<Option<WorkspaceHeadBindingV1>> {
         self.windows()?
             .require_absent("workspace-head-binding-v1.json")?;
         Ok(None)
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn workspace_head_binding(&self) -> io::Result<Option<WorkspaceHeadBindingV1>> {
         let path = self.directory.join("workspace-head-binding-v1.json");
         if !path.exists() {
@@ -752,6 +763,7 @@ impl ConversationStore {
         self.write_workspace_head_binding(expected, manifest_id, true)
     }
 
+    #[cfg(not(windows))]
     fn write_workspace_head_binding(
         &self,
         expected: &ConversationSnapshot,
@@ -821,12 +833,12 @@ impl ConversationStore {
             .directory
             .join("snapshots")
             .join(format!("{generation}-{raw_hash}.json"));
-        #[cfg(not(all(test, windows)))]
+        #[cfg(not(windows))]
         let bytes = {
             reject_symlink(&path)?;
             fs::read(&path)?
         };
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         let bytes = self
             .windows()?
             .read_snapshot(path.file_name().ok_or_else(windows_unsupported)?)?;
@@ -856,7 +868,7 @@ impl ConversationStore {
         })
     }
 
-    #[cfg(all(not(unix), not(all(test, windows))))]
+    #[cfg(all(not(unix), not(windows)))]
     pub fn lock(&self) -> io::Result<LockedConversation<'_>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -869,9 +881,9 @@ impl ConversationStore {
 /// Do not retain this across provider calls.
 pub struct LockedConversation<'a> {
     store: &'a ConversationStore,
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     _lock: File,
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     _lock: polaris_auth::protection::WindowsFamilyFile,
 }
 impl Drop for LockedConversation<'_> {
@@ -1214,8 +1226,16 @@ impl ConversationStore {
             ));
         }
         let raw_path = child.directory.join("raw.jsonl");
-        reject_symlink(&raw_path)?;
-        let raw = read(&raw_path)?;
+        #[cfg(not(windows))]
+        let raw = {
+            reject_symlink(&raw_path)?;
+            read(&raw_path)?
+        };
+        #[cfg(windows)]
+        let raw = {
+            let _ = raw_path;
+            child.windows()?.read("raw.jsonl")?
+        };
         let initial_len = usize::try_from(expected.raw_offset)
             .map_err(|_| invalid("Invalid rewind candidate source range"))?;
         if raw.len() < initial_len
@@ -1276,7 +1296,53 @@ impl ConversationStore {
         Ok(child)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn create_rewind_candidate(
+        data_root: &Path,
+        expected: ConversationSnapshot,
+        metadata: &RewindBranchMetadataV1,
+    ) -> io::Result<Self> {
+        expected.state.validate()?;
+        windows_state_admission(&expected.state)?;
+        validate_rewind_branch_metadata(metadata)?;
+        if expected.state.generation != 1
+            || expected.raw_offset != expected.state.raw_commit_offset
+            || expected.raw_hash != expected.state.raw_commit_hash
+            || metadata.branch_initial_raw_offset != expected.raw_offset
+            || metadata.branch_initial_raw_hash != expected.raw_hash
+        {
+            return Err(invalid("Invalid rewind candidate initial state"));
+        }
+        let windows = WindowsConversationStore::create(data_root, &expected.state.session_id)?;
+        // The existing typed metadata is durable before a valid state marker
+        // can expose this child. Interrupted children are never repaired here.
+        windows.write_create_new("rewind-branch-v1.json", &serde_json::to_vec(metadata)?)?;
+        fail_point("rewind_candidate_after_metadata")?;
+        let mut raw = windows
+            .directory
+            .open_file(std::ffi::OsStr::new("raw.jsonl"), true, false)
+            .map_err(windows_error)?;
+        for event in &expected.events {
+            serde_json::to_writer(&mut raw, event)?;
+            raw.write_all(b"\n")?;
+        }
+        raw.sync_all()?;
+        drop(raw);
+        windows.atomic_write("state.json", &serde_json::to_vec(&expected.state)?)?;
+        windows.directory.sync_all().map_err(windows_error)?;
+        let child = Self {
+            directory: data_root
+                .join("sessions-v2")
+                .join(&expected.state.session_id),
+            project_id: expected.state.project_id.clone(),
+            session_id: expected.state.session_id.clone(),
+            windows: Some(windows),
+        };
+        child.lock()?.check_snapshot(&expected)?;
+        Ok(child)
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn create_rewind_candidate(
         _data_root: &Path,
         _expected: ConversationSnapshot,
@@ -1290,10 +1356,15 @@ impl ConversationStore {
 }
 
 impl LockedConversation<'_> {
+    #[cfg(windows)]
+    fn save_rewind_boundaries(&self, _boundaries: &[RewindBoundaryV1]) -> io::Result<()> {
+        self.store.windows()?.verify()?;
+        Err(windows_unsupported())
+    }
     fn load_rewind_boundaries(&self) -> io::Result<Vec<RewindBoundaryV1>> {
         self.load_rewind_boundaries_with_reader(&mut |path| fs::read(path))
     }
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     fn load_rewind_boundaries_with_reader(
         &self,
         read: &mut impl FnMut(&Path) -> io::Result<Vec<u8>>,
@@ -1306,7 +1377,7 @@ impl LockedConversation<'_> {
         decode_rewind_boundaries(&read(&path)?)
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     fn load_rewind_boundaries_with_reader(
         &self,
         _read: &mut impl FnMut(&Path) -> io::Result<Vec<u8>>,
@@ -1317,6 +1388,7 @@ impl LockedConversation<'_> {
         Ok(Vec::new())
     }
 
+    #[cfg(not(windows))]
     fn save_rewind_boundaries(&self, boundaries: &[RewindBoundaryV1]) -> io::Result<()> {
         for boundary in boundaries {
             validate_rewind_boundary(boundary)?;
@@ -1356,31 +1428,33 @@ impl LockedConversation<'_> {
         &self,
         read: &mut impl FnMut(&Path) -> io::Result<Vec<u8>>,
     ) -> io::Result<ConversationSnapshot> {
+        #[cfg(windows)]
+        self.store.windows()?.admit_supported()?;
         let state_path = self.store.directory.join("state.json");
-        #[cfg(not(all(test, windows)))]
+        #[cfg(not(windows))]
         let state_bytes = {
             reject_symlink(&state_path)?;
             read(&state_path)?
         };
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         let state_bytes = {
             let _ = (read, &state_path);
             self.store.windows()?.read("state.json")?
         };
         let state: ConversationStateV2 = serde_json::from_slice(&state_bytes)?;
         state.validate()?;
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         windows_state_admission(&state)?;
         if state.project_id != self.store.project_id || state.session_id != self.store.session_id {
             return Err(invalid("Session ownership mismatch"));
         }
         let raw_path = self.store.directory.join("raw.jsonl");
-        #[cfg(not(all(test, windows)))]
+        #[cfg(not(windows))]
         let bytes = {
             reject_symlink(&raw_path)?;
             read(&raw_path)?
         };
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         let bytes = {
             let _ = raw_path;
             self.store.windows()?.read("raw.jsonl")?
@@ -1430,12 +1504,12 @@ impl LockedConversation<'_> {
         let mut line = serde_json::to_vec(&event)?;
         line.push(b'\n');
         let path = self.store.directory.join("raw.jsonl");
-        #[cfg(not(all(test, windows)))]
+        #[cfg(not(windows))]
         let mut file = {
             reject_symlink(&path)?;
             OpenOptions::new().append(true).open(path)?
         };
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         let mut file = {
             let _ = path;
             self.store.windows()?.append_file()?
@@ -1455,11 +1529,11 @@ impl LockedConversation<'_> {
             expected.state.generation, expected.raw_hash
         ));
         let body = serde_json::to_vec(expected)?;
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         self.store
             .windows()?
             .save_snapshot(path.file_name().ok_or_else(windows_unsupported)?, &body)?;
-        #[cfg(not(all(test, windows)))]
+        #[cfg(not(windows))]
         if path.exists() {
             reject_symlink(&path)?;
             if fs::read(&path)? != body {
@@ -1506,7 +1580,7 @@ impl LockedConversation<'_> {
         expected: &ConversationSnapshot,
         mut next: ConversationStateV2,
     ) -> io::Result<()> {
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         windows_state_admission(&next)?;
         next.generation = next
             .generation
@@ -1518,9 +1592,9 @@ impl LockedConversation<'_> {
         next.recent_turn_ids = turns.into_iter().rev().take(REAL_TURN_WINDOW).collect();
         next.recent_turn_ids.reverse();
         if let Some(coverage) = &next.structured_coverage {
-            #[cfg(not(all(test, windows)))]
+            #[cfg(not(windows))]
             let bytes = fs::read(self.store.directory.join("raw.jsonl"))?;
-            #[cfg(all(test, windows))]
+            #[cfg(windows)]
             let bytes = self.store.windows()?.read("raw.jsonl")?;
             validate_coverage_boundary(&bytes, expected, expected.raw_offset, coverage)?;
         }
@@ -1543,12 +1617,12 @@ impl LockedConversation<'_> {
                 binding
             });
         fail_point("marker")?;
-        #[cfg(not(all(test, windows)))]
+        #[cfg(not(windows))]
         atomic_write(
             &self.store.directory.join("state.json"),
             &serde_json::to_vec(&next)?,
         )?;
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         self.store
             .windows()?
             .atomic_write("state.json", &serde_json::to_vec(&next)?)?;
@@ -1615,14 +1689,14 @@ impl LockedConversation<'_> {
         next.visible_structured_publication_ids.clear();
         next.structured_coverage = None;
         next.ancestors.clear();
-        #[cfg(not(all(test, windows)))]
+        #[cfg(not(windows))]
         {
             atomic_write(
                 &self.store.directory.join("state.json"),
                 &serde_json::to_vec(&next)?,
             )
         }
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         {
             self.store
                 .windows()?
@@ -2298,7 +2372,7 @@ fn private_directory(_path: &Path) -> io::Result<()> {
         "Cannot verify conversation storage protections on this platform",
     ))
 }
-#[cfg(not(all(test, windows)))]
+#[cfg(not(windows))]
 fn private_file(path: &Path, create: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(create);
@@ -2309,7 +2383,7 @@ fn private_file(path: &Path, create: bool) -> io::Result<File> {
     }
     options.open(path)
 }
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 fn private_file(_path: &Path, _create: bool) -> io::Result<File> {
     Err(windows_unsupported())
 }
@@ -2335,21 +2409,21 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     File::open(parent)?.sync_all()
 }
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 fn windows_unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
         "This Windows storage path lacks protection support",
     )
 }
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 fn windows_error(error: polaris_auth::AuthError) -> io::Error {
     match error {
         polaris_auth::AuthError::Io(error) => error,
         _ => windows_unsupported(),
     }
 }
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 pub(crate) fn windows_state_admission(state: &ConversationStateV2) -> io::Result<()> {
     // Structured receipts and workflow/workspace owners retain their refusal.
     if state.history_mode == HistoryMode::Structured10
@@ -2361,15 +2435,52 @@ pub(crate) fn windows_state_admission(state: &ConversationStateV2) -> io::Result
     }
     Ok(())
 }
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 #[derive(Clone, Debug)]
 struct WindowsConversationStore {
+    data_root: PathBuf,
     directory: std::sync::Arc<polaris_auth::protection::WindowsFamilyDirectory>,
     snapshots: std::sync::Arc<polaris_auth::protection::WindowsFamilyDirectory>,
 }
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 impl WindowsConversationStore {
+    fn verify(&self) -> io::Result<()> {
+        crate::windows_fs::verify_store_entry(&self.data_root)?;
+        self.directory.revalidate().map_err(windows_error)?;
+        self.snapshots.revalidate().map_err(windows_error)
+    }
+    fn admit_supported(&self) -> io::Result<()> {
+        self.verify()?;
+        self.require_absent("rewind-boundaries-v1.json")?;
+        self.require_absent("workspace-head-binding-v1.json")?;
+        self.branch_metadata()?;
+        Ok(())
+    }
+    fn branch_metadata(&self) -> io::Result<Option<RewindBranchMetadataV1>> {
+        self.verify()?;
+        let body = match self.read("rewind-branch-v1.json") {
+            Ok(body) => body,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let metadata = serde_json::from_slice(&body)?;
+        validate_rewind_branch_metadata(&metadata)?;
+        Ok(Some(metadata))
+    }
+    fn write_create_new(&self, name: &str, body: &[u8]) -> io::Result<()> {
+        self.admit_supported()?;
+        let mut file = self
+            .directory
+            .open_file(std::ffi::OsStr::new(name), true, true)
+            .map_err(windows_error)?;
+        file.write_all(body)?;
+        file.sync_all()?;
+        drop(file);
+        self.directory.sync_all().map_err(windows_error)?;
+        self.verify()
+    }
     fn root(path: &Path) -> io::Result<polaris_auth::protection::WindowsFamilyDirectory> {
+        crate::windows_fs::verify_store_entry(path)?;
         polaris_auth::protection::WindowsFamilyDirectory::open_existing(path)
             .map_err(|_| windows_unsupported())
     }
@@ -2414,6 +2525,7 @@ impl WindowsConversationStore {
         directory.sync_all().map_err(windows_error)?;
         sessions.sync_all().map_err(windows_error)?;
         Ok(Self {
+            data_root: data_root.into(),
             directory: std::sync::Arc::new(directory),
             snapshots: std::sync::Arc::new(snapshots),
         })
@@ -2430,26 +2542,36 @@ impl WindowsConversationStore {
             .child(std::ffi::OsStr::new("snapshots"), false)
             .map_err(windows_error)?;
         Ok(Self {
+            data_root: data_root.into(),
             directory: std::sync::Arc::new(directory),
             snapshots: std::sync::Arc::new(snapshots),
         })
     }
     fn read(&self, name: &str) -> io::Result<Vec<u8>> {
-        Self::read_at(&self.directory, std::ffi::OsStr::new(name))
+        self.verify()?;
+        let value = Self::read_at(&self.directory, std::ffi::OsStr::new(name))?;
+        self.verify()?;
+        Ok(value)
     }
     fn read_at(
         dir: &polaris_auth::protection::WindowsFamilyDirectory,
         name: &std::ffi::OsStr,
     ) -> io::Result<Vec<u8>> {
         let mut file = dir.open_file(name, false, false).map_err(windows_error)?;
+        let before = file.version()?;
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        if file.version()? != before || bytes.len() as u64 != before.1 {
+            return Err(invalid("Session bytes changed while reading"));
+        }
         Ok(bytes)
     }
     fn read_snapshot(&self, name: &std::ffi::OsStr) -> io::Result<Vec<u8>> {
+        self.verify()?;
         Self::read_at(&self.snapshots, name)
     }
     fn require_absent(&self, name: &str) -> io::Result<()> {
+        self.verify()?;
         match self
             .directory
             .open_file(std::ffi::OsStr::new(name), false, false)
@@ -2461,6 +2583,7 @@ impl WindowsConversationStore {
         }
     }
     fn append_file(&self) -> io::Result<polaris_auth::protection::WindowsFamilyFile> {
+        self.admit_supported()?;
         let mut file = self
             .directory
             .open_file(std::ffi::OsStr::new("raw.jsonl"), true, false)
@@ -2479,6 +2602,7 @@ impl WindowsConversationStore {
         .into()
     }
     fn atomic_write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.admit_supported()?;
         let temporary = Self::temporary();
         let mut file = self
             .directory
@@ -2496,6 +2620,7 @@ impl WindowsConversationStore {
         self.directory.sync_all().map_err(windows_error)
     }
     fn save_snapshot(&self, name: &std::ffi::OsStr, body: &[u8]) -> io::Result<()> {
+        self.admit_supported()?;
         match Self::read_at(&self.snapshots, name) {
             Ok(existing) if existing == body => return Ok(()),
             Ok(_) => return Err(invalid("Different content for the same snapshot ID")),
@@ -2512,18 +2637,8 @@ impl WindowsConversationStore {
         file.sync_all()?;
         drop(file);
         fail_point("atomic_rename")?;
-        if !self
-            .snapshots
-            .link_no_replace(&temporary, name)
-            .map_err(windows_error)?
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "The snapshot publication destination already exists",
-            ));
-        }
         self.snapshots
-            .unlink_file(&temporary)
+            .rename_file_no_clobber(&temporary, name)
             .map_err(windows_error)?;
         fail_point("atomic_directory_sync")?;
         self.snapshots.sync_all().map_err(windows_error)?;

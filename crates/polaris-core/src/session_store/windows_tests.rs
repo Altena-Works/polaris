@@ -334,10 +334,17 @@ fn windows_session_native_unsupported_and_duplicate_refuse_before_schema() {
         io::ErrorKind::Unsupported
     );
     assert_eq!(
-        PersistedSession::import(&root, &other, "project", HistoryMode::Legacy, None, &[],)
-            .err()
-            .unwrap()
-            .kind(),
+        PersistedSession::import(
+            &root,
+            &other,
+            "project",
+            HistoryMode::Legacy,
+            Some(&workflow),
+            &[],
+        )
+        .err()
+        .unwrap()
+        .kind(),
         io::ErrorKind::Unsupported
     );
     let mut candidate = saved.store.lock().unwrap().snapshot().unwrap().state;

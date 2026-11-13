@@ -57,7 +57,7 @@ impl PersistedSession {
     pub fn verification_store_root(&self) -> PathBuf {
         self.data_root.clone()
     }
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn create(
         data_root: &Path,
         database: &Path,
@@ -75,7 +75,7 @@ impl PersistedSession {
         )
     }
 
-    #[cfg(not(any(unix, all(test, windows))))]
+    #[cfg(not(any(unix, windows)))]
     pub fn create(
         _data_root: &Path,
         _database: &Path,
@@ -109,7 +109,7 @@ impl PersistedSession {
     /// [`Self::create_with_id`] for a conversation whose first saved state
     /// already records the binding it is held with, so there is no moment in
     /// which it exists, or takes a turn, without one.
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn create_held_with(
         data_root: &Path,
         database: &Path,
@@ -121,7 +121,7 @@ impl PersistedSession {
     ) -> io::Result<Self> {
         let mut state = Self::new_state(project_id, session_id, mode, workflow)?;
         state.held_with = held_with;
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         let _creation_guard = windows_creation_guard(data_root, &state)?;
         let mut memory = open_session_memory(database, true)?;
         // A structured session is saved only after its index migration reads back.
@@ -149,7 +149,7 @@ impl PersistedSession {
         })
     }
 
-    #[cfg(not(any(unix, all(test, windows))))]
+    #[cfg(not(any(unix, windows)))]
     pub fn create_held_with(
         _data_root: &Path,
         _database: &Path,
@@ -172,7 +172,7 @@ impl PersistedSession {
         mode: HistoryMode,
         workflow: Option<&SessionWorkflow>,
     ) -> io::Result<ConversationStateV2> {
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         if workflow.is_some() {
             windows_refuse_owner()?;
         }
@@ -357,7 +357,7 @@ impl PersistedSession {
         before_state_hash: &str,
         candidate: ConversationStateV2,
     ) -> io::Result<ConversationSnapshot> {
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         windows_refuse_owner()?;
         let mut cursor = self.cursor()?;
         let mut lock = self.store.lock()?;
@@ -430,7 +430,7 @@ impl PersistedSession {
         before_state_hash: &str,
         candidate: ConversationStateV2,
     ) -> io::Result<ConversationSnapshot> {
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         crate::conversation_state::windows_state_admission(&candidate)?;
         let mut cursor = self.cursor()?;
         let mut lock = self.store.lock()?;
@@ -977,7 +977,7 @@ impl PersistedSession {
         workflow: Option<&SessionWorkflow>,
         admission: Option<(&str, &str)>,
     ) -> io::Result<Option<crate::request_input::SourceBinding>> {
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         if workflow.is_some() {
             windows_refuse_owner()?;
         }
@@ -1374,8 +1374,6 @@ impl PersistedSession {
         workflow: Option<&SessionWorkflow>,
         messages: &[Message],
     ) -> io::Result<Self> {
-        #[cfg(all(test, windows))]
-        windows_refuse_owner()?;
         let this = Self::create(data_root, database, project_id, mode, workflow)?;
         let events: Vec<_> = messages
             .iter()
@@ -1428,7 +1426,7 @@ impl PersistedSession {
         &self,
         mut config: WorkflowConfig,
     ) -> io::Result<(SessionWorkflow, bool)> {
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         windows_refuse_owner()?;
         let state = self.snapshot()?.state;
         if let Some(reference) = &state.workflow.active_change_contract {
@@ -1590,22 +1588,22 @@ fn validate_owner_convergence_for_state(
 }
 
 fn open_session_memory(database: &Path, _create: bool) -> io::Result<MemoryStore> {
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     let memory = MemoryStore::open_windows_protected(database, _create);
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     let memory = MemoryStore::open(database);
     memory.map_err(io::Error::other)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 fn windows_refuse_owner() -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "Private artifact/workflow storage is unavailable in this Windows test",
+        "Private artifact/workflow storage is unavailable on Windows",
     ))
 }
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 fn windows_creation_guard(
     data_root: &Path,
     state: &ConversationStateV2,
@@ -1621,6 +1619,7 @@ fn windows_creation_guard(
             "Cannot verify session storage protections on this platform",
         )
     };
+    crate::windows_fs::verify_store_entry(data_root)?;
     state.validate()?;
     crate::conversation_state::windows_state_admission(state)?;
     let root = WindowsFamilyDirectory::open_existing(data_root).map_err(|_| unavailable())?;

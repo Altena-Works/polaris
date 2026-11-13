@@ -1727,6 +1727,29 @@ mod windows {
             self.revalidate()?;
             Ok(true)
         }
+        /// Publish one private file within this retained directory without
+        /// replacing an existing name. The source is consumed only on success.
+        pub fn rename_file_no_clobber(
+            &self,
+            source: &OsStr,
+            target: &OsStr,
+        ) -> Result<(), AuthError> {
+            component(source)?;
+            component(target)?;
+            self.revalidate()?;
+            let mut file = self.guard.root.open_file_for_rename(source)?;
+            let expected = file.identity();
+            file.rename_no_clobber(self.guard.root.directory(), target)?;
+            self.revalidate()?;
+            // Release the owned DELETE handle before opening a non-movable
+            // reader. The rename itself has already verified its target ID.
+            drop(file);
+            let named = self.open_file(target, false, false)?;
+            if named.identity()? != expected {
+                return Err(AuthError::Protection);
+            }
+            self.revalidate()
+        }
         fn set_name(
             &self,
             file: &WindowsPinnedFile,

@@ -192,6 +192,112 @@ fn native_write(store: &ConversationStore, name: &str, bytes: &[u8]) {
     file.sync_all().unwrap();
 }
 
+fn native_candidate_plan(root: &Path) -> (ConversationSnapshot, RewindBranchMetadataV1) {
+    let source = native_store(root);
+    let mut lock = source.lock().unwrap();
+    let snapshot = native_turn(&mut lock);
+    let mut next = state();
+    next.session_id = "00000000-0000-4000-8000-000000000002".into();
+    next.generation = 1;
+    next.raw_commit_offset = snapshot.raw_offset;
+    next.raw_commit_hash = snapshot.raw_hash.clone();
+    next.recent_turn_ids = snapshot.active_turns();
+    let expected = ConversationSnapshot {
+        state: next,
+        raw_hash: snapshot.raw_hash.clone(),
+        raw_offset: snapshot.raw_offset,
+        events: snapshot.events,
+    };
+    let metadata = RewindBranchMetadataV1 {
+        schema_version: REWIND_BOUNDARY_SCHEMA_VERSION,
+        boundary_id: "native-boundary".into(),
+        origin_session_id: ID.into(),
+        origin_generation: 0,
+        workspace_pre_manifest_id: "before".into(),
+        workspace_post_manifest_id: "after".into(),
+        branch_initial_raw_offset: expected.raw_offset,
+        branch_initial_raw_hash: expected.raw_hash.clone(),
+        visible_memory_raw_object_ids: vec!["a".repeat(64)],
+    };
+    (expected, metadata)
+}
+
+#[test]
+fn windows_conversation_native_typed_candidate_metadata_and_raw_restart() {
+    let root = native_root("typed-candidate");
+    let (expected, metadata) = native_candidate_plan(&root);
+    let child =
+        ConversationStore::create_rewind_candidate(&root, expected.clone(), &metadata).unwrap();
+    assert_eq!(
+        fs::read(child.directory().join("rewind-branch-v1.json")).unwrap(),
+        serde_json::to_vec(&metadata).unwrap()
+    );
+    assert_eq!(
+        child.rewind_branch_metadata().unwrap(),
+        Some(metadata.clone())
+    );
+    child.lock().unwrap().check_snapshot(&expected).unwrap();
+    drop(child);
+    let reopened = ConversationStore::open(&root, "project", &expected.state.session_id).unwrap();
+    assert_eq!(reopened.rewind_branch_metadata().unwrap(), Some(metadata));
+    reopened.lock().unwrap().check_snapshot(&expected).unwrap();
+    assert!(
+        ConversationStore::create_rewind_candidate(
+            &root,
+            expected.clone(),
+            &reopened.rewind_branch_metadata().unwrap().unwrap()
+        )
+        .is_err()
+    );
+    reopened.lock().unwrap().check_snapshot(&expected).unwrap();
+}
+
+#[test]
+fn windows_conversation_native_partial_candidate_never_becomes_resumable() {
+    let root = native_root("partial-candidate");
+    let (expected, metadata) = native_candidate_plan(&root);
+    FAIL_POINT.with(|failure| failure.set(Some("rewind_candidate_after_metadata")));
+    let result = ConversationStore::create_rewind_candidate(&root, expected.clone(), &metadata);
+    FAIL_POINT.with(|failure| failure.set(None));
+    assert!(result.is_err());
+    let child = root.join("sessions-v2").join(&expected.state.session_id);
+    let bytes = fs::read(child.join("rewind-branch-v1.json")).unwrap();
+    assert_eq!(bytes, serde_json::to_vec(&metadata).unwrap());
+    assert!(!child.join("state.json").exists());
+    let before = names(&child);
+    assert!(ConversationStore::open(&root, "project", &expected.state.session_id).is_err());
+    assert!(ConversationStore::create_rewind_candidate(&root, expected, &metadata).is_err());
+    assert_eq!(names(&child), before);
+    assert_eq!(
+        fs::read(child.join("rewind-branch-v1.json")).unwrap(),
+        bytes
+    );
+}
+
+#[test]
+fn windows_conversation_native_malformed_branch_refuses_before_append() {
+    let root = native_root("bad-branch");
+    let store = native_store(&root);
+    let marker = fs::read(store.directory().join("state.json")).unwrap();
+    native_write(&store, "rewind-branch-v1.json", b"{}");
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .append(Message::user("not saved"), true)
+            .is_err()
+    );
+    assert_eq!(fs::read(store.directory().join("raw.jsonl")).unwrap(), b"");
+    assert_eq!(
+        fs::read(store.directory().join("state.json")).unwrap(),
+        marker
+    );
+    assert_eq!(
+        fs::read(store.directory().join("rewind-branch-v1.json")).unwrap(),
+        b"{}"
+    );
+}
+
 #[test]
 fn windows_conversation_native_roundtrip_snapshot_and_publication() {
     for mode in [HistoryMode::Legacy, HistoryMode::Strict10] {
