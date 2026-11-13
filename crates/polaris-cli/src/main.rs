@@ -2451,11 +2451,23 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    #[cfg(windows)]
+    let _entry_lease = match polaris_mcp::entry_gate::install_current_entry() {
+        Ok(lease) => lease,
+        Err(error) => {
+            eprintln!("Cannot verify Windows entry admission ({error}). Nothing was started.");
+            return ExitCode::FAILURE;
+        }
+    };
     let args = Args::parse();
     // Only an argument-free Windows launch enters browsing. Explicit options,
     // even when equal to their defaults, retain the normal refusal path.
     #[cfg(windows)]
     if std::env::args_os().nth(1).is_none() {
+        if polaris_mcp::entry_gate::verify_current_entry().is_err() {
+            eprintln!("Windows entry admission changed. Nothing was started.");
+            return ExitCode::FAILURE;
+        }
         return polaris_tui::run_windows_read_only();
     }
     #[cfg(target_os = "linux")]
@@ -2537,6 +2549,11 @@ where
 }
 
 async fn main_with_args(mut args: Args) -> ExitCode {
+    #[cfg(windows)]
+    if polaris_mcp::entry_gate::verify_current_entry().is_err() {
+        eprintln!("Windows entry admission changed. Nothing was started.");
+        return ExitCode::FAILURE;
+    }
     if cfg!(windows)
         && matches!(
             args.command.as_ref(),

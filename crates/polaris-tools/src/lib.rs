@@ -9,6 +9,9 @@ pub mod bash;
 pub mod edit;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod entry_kernel;
+#[cfg(windows)]
+#[path = "entry_kernel/windows.rs"]
+pub mod entry_kernel;
 pub mod isolated_read;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod native_mount;
