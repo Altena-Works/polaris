@@ -8,7 +8,12 @@ use crate::management_effect::{
     ManagementUnknownReasonV1, PrepareManagementEffectV1,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{os::unix::ffi::OsStrExt, path::Path};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+#[cfg(windows)]
+#[path = "apply_intent/windows.rs"]
+mod windows;
 
 pub const MAX_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_INTENT_GENERATION_BYTES: u64 = 65_536;
@@ -133,10 +138,10 @@ pub fn require_root_encoding(
     path: &Path,
     root: RootKindV1,
 ) -> std::result::Result<&str, ApplyAdmissionErrorV1> {
-    let raw = path.as_os_str().as_bytes();
+    let raw = path.as_os_str().as_encoded_bytes();
     let text = std::str::from_utf8(raw)
         .map_err(|_| ApplyAdmissionErrorV1::UnsupportedRootEncoding { root })?;
-    if std::ffi::OsStr::new(text).as_bytes() != raw {
+    if std::ffi::OsStr::new(text).as_encoded_bytes() != raw {
         return Err(ApplyAdmissionErrorV1::UnsupportedRootEncoding { root });
     }
     Ok(text)
@@ -270,7 +275,7 @@ pub fn validate_relative_path(path: &str) -> Result<()> {
             p.is_empty()
                 || p == "."
                 || p == ".."
-                || std::ffi::OsStr::new(p).as_bytes() != p.as_bytes()
+                || std::ffi::OsStr::new(p).as_encoded_bytes() != p.as_bytes()
         })
     {
         return Err(ApplyIntentError::Invalid("relative path"));
@@ -627,6 +632,7 @@ pub(crate) struct CapacityRootsV1 {
     pub desktop: Option<CapacityRootSampleV1>,
 }
 
+#[cfg(unix)]
 fn available_from_statvfs(unit: u64, blocks: u64) -> Result<u64> {
     if unit == 0 {
         return Err(ApplyIntentError::Invalid("zero allocation unit"));
@@ -634,6 +640,7 @@ fn available_from_statvfs(unit: u64, blocks: u64) -> Result<u64> {
     blocks.checked_mul(unit).ok_or(ApplyIntentError::Overflow)
 }
 
+#[cfg(unix)]
 fn sample_statvfs(file: &File) -> Result<(u64, u64)> {
     let mut value = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: live directory descriptor and valid, correctly sized output.
@@ -647,6 +654,7 @@ fn sample_statvfs(file: &File) -> Result<(u64, u64)> {
     Ok((unit, available_from_statvfs(unit, value.f_bavail as u64)?))
 }
 
+#[cfg(unix)]
 impl CapacityRootsV1 {
     pub(crate) fn from_pinned_files(
         state: &File,
@@ -2280,7 +2288,9 @@ impl ArchiveSealV1 {
     }
 }
 
+#[cfg(unix)]
 use crate::project_mutation::ProjectMutationLeaseV1;
+#[cfg(unix)]
 use std::{
     ffi::{CString, OsStr},
     fs::{File, Metadata},
@@ -2295,17 +2305,20 @@ use std::{
 /// A leaf in a no-follow component walk. The descriptor stays open while the
 /// corresponding path is rechecked; names never replace that identity.
 #[derive(Debug)]
+#[cfg(unix)]
 struct IntentDirectory {
     file: File,
     path: PathBuf,
     identity: IdentityV1,
 }
+#[cfg(unix)]
 fn file_identity(metadata: &Metadata) -> IdentityV1 {
     IdentityV1 {
         device: metadata.dev(),
         inode: metadata.ino(),
     }
 }
+#[cfg(unix)]
 fn private_metadata(metadata: &Metadata, directory: bool) -> Result<()> {
     let wanted = if directory { 0o700 } else { 0o600 };
     if metadata.uid() != unsafe { libc::geteuid() }
@@ -2317,6 +2330,7 @@ fn private_metadata(metadata: &Metadata, directory: bool) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(unix)]
 fn component(name: &OsStr) -> Result<CString> {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
@@ -2324,6 +2338,7 @@ fn component(name: &OsStr) -> Result<CString> {
     }
     CString::new(bytes).map_err(|_| ApplyIntentError::Invalid("NUL component"))
 }
+#[cfg(unix)]
 fn owned_fd(fd: libc::c_int) -> Result<File> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -2331,6 +2346,7 @@ fn owned_fd(fd: libc::c_int) -> Result<File> {
     // SAFETY: successful openat returns a new descriptor owned by this call.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
+#[cfg(unix)]
 impl IntentDirectory {
     fn open(path: &Path) -> Result<Self> {
         if !path.is_absolute()
@@ -2609,6 +2625,7 @@ impl IntentDirectory {
         Ok(())
     }
 }
+#[cfg(unix)]
 fn read_bounded(file: &File, maximum: u64) -> Result<Vec<u8>> {
     let initial = file.metadata()?;
     private_metadata(&initial, false)?;
@@ -2652,6 +2669,7 @@ fn read_bounded(file: &File, maximum: u64) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+#[cfg(unix)]
 fn rename_directory_entry(
     from: &IntentDirectory,
     old: &str,
@@ -2698,6 +2716,8 @@ pub struct InspectedApplyIntentV1 {
     pub generations: Vec<ApplyIntentEnvelopeV1>,
     pub pending_generation: Option<Vec<u8>>,
     pub seal: Option<ArchiveSealV1>,
+    #[cfg(windows)]
+    native_proof: Option<std::sync::Arc<windows::Proof>>,
 }
 impl InspectedApplyIntentV1 {
     pub fn descriptor(&self) -> &ApplyIntentDescriptorV1 {
@@ -2787,13 +2807,16 @@ impl InspectedApplyIntentV1 {
 /// Internal to the shared owner: adapters cannot publish intents directly.
 /// The project mutation lease remains borrowed for the entire store lifetime.
 #[derive(Debug)]
+#[cfg(unix)]
 pub(crate) struct ApplyIntentStoreV1<'lease> {
     state: IntentDirectory,
     root: Option<IntentDirectory>,
     lease: crate::project_mutation::ProjectReadLeaseV1<'lease>,
 }
 /// Exposes only idle inspection; writers retain their actual EX constructor.
+#[cfg(unix)]
 pub(crate) struct ApplyIntentIdleReadV1<'a>(ApplyIntentStoreV1<'a>);
+#[cfg(unix)]
 impl<'a> ApplyIntentIdleReadV1<'a> {
     pub(crate) fn inspect(
         state: &Path,
@@ -2805,6 +2828,7 @@ impl<'a> ApplyIntentIdleReadV1<'a> {
         self.0.require_idle()
     }
 }
+#[cfg(unix)]
 impl<'lease> ApplyIntentStoreV1<'lease> {
     pub(crate) fn inspect(state: &Path, lease: &'lease ProjectMutationLeaseV1) -> Result<Self> {
         Self::inspect_read(
@@ -3106,6 +3130,7 @@ impl<'lease> ApplyIntentStoreV1<'lease> {
 // checks lease/state identity and occupancy before calling it. Keeping the
 // publication in one place also lets the frozen wire fixture use stable IDs;
 // full store tests separately exercise the real pinned state/lease guard.
+#[cfg(unix)]
 struct AdmissionArtifacts<'a> {
     envelope: &'a ApplyIntentEnvelopeV1,
     request_bytes: &'a [u8],
@@ -3113,6 +3138,7 @@ struct AdmissionArtifacts<'a> {
     binding_bytes: Option<&'a [u8]>,
     generation_bytes: &'a [u8],
 }
+#[cfg(unix)]
 fn publish_admission_directory(
     staging: &IntentDirectory,
     active: &IntentDirectory,
@@ -3182,8 +3208,26 @@ fn publish_admission_directory(
     tests::checkpoint("admission-readback")?;
     Ok(())
 }
+// Both readers feed the same canonical validator; this trait grants no writes.
+trait IntentArtifacts {
+    fn names(&self, maximum: Option<usize>) -> Result<Vec<String>>;
+    fn read(&self, name: &str, maximum: u64) -> Result<Vec<u8>>;
+    fn verify(&self) -> Result<()>;
+}
+#[cfg(unix)]
+impl IntentArtifacts for IntentDirectory {
+    fn names(&self, maximum: Option<usize>) -> Result<Vec<String>> {
+        IntentDirectory::names(self, maximum)
+    }
+    fn read(&self, name: &str, maximum: u64) -> Result<Vec<u8>> {
+        IntentDirectory::read(self, name, maximum)
+    }
+    fn verify(&self) -> Result<()> {
+        IntentDirectory::verify(self)
+    }
+}
 fn inspect_intent_directory(
-    directory: &IntentDirectory,
+    directory: &impl IntentArtifacts,
     require_seal: bool,
 ) -> Result<InspectedApplyIntentV1> {
     let names = directory.names(Some(18))?;
@@ -3284,6 +3328,8 @@ fn inspect_intent_directory(
         generations,
         pending_generation,
         seal,
+        #[cfg(windows)]
+        native_proof: None,
     };
     if let Some(seal) = &inspected.seal {
         inspected.verify_seal_chain(seal)?;
@@ -3292,7 +3338,7 @@ fn inspect_intent_directory(
     Ok(inspected)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
