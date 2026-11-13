@@ -25,9 +25,9 @@ mod generation;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "session_manager_migration.rs"]
 pub(super) mod migration;
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 use polaris_auth::protection::WindowsFamilyFile as File;
-#[cfg(not(all(test, windows)))]
+#[cfg(not(windows))]
 use std::fs::File;
 use std::{
     cell::Cell,
@@ -98,6 +98,8 @@ impl SessionManagerStore {
     pub(super) fn from_root(root: Arc<Directory>) -> StoreResult<Self> {
         root.verify()?;
         let directory = Arc::new(root.ensure_child(DIRECTORY)?);
+        #[cfg(windows)]
+        directory.preflight_manager_owner()?;
         let lock = open_or_create(&directory, OWNER_LOCK)?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -534,6 +536,9 @@ fn write_immutable(directory: &Directory, name: &str, bytes: &[u8]) -> StoreResu
         let _ = directory.unlink_file(&temporary);
         return Err(error);
     }
+    #[cfg(windows)]
+    let published = directory.move_no_replace(&temporary, name)?;
+    #[cfg(not(windows))]
     let published = directory.link_no_replace(&temporary, name)?;
     let result = if published {
         directory.sync()

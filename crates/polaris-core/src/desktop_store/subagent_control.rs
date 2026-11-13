@@ -11,11 +11,11 @@ use crate::{
     conversation_state::content_hash,
     subagent_control::{ChildControlPlaneV1, RootAttemptId, RootRunId, TaskId},
 };
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 use polaris_auth::protection::WindowsFamilyFile as File;
 use polaris_desktop_protocol::ids::{ProjectId, SessionId};
 use serde::{Deserialize, Serialize};
-#[cfg(not(all(test, windows)))]
+#[cfg(not(windows))]
 use std::fs::File;
 use std::{
     io::{Read, Write},
@@ -83,12 +83,12 @@ impl SubagentControlOwner {
         Self::from_root(root, binding)
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(super) fn from_root(_: Arc<Directory>, _: SubagentControlBindingV1) -> StoreResult<Self> {
         Err(StoreError::UnsupportedPlatform)
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub(super) fn from_root(
         root: Arc<Directory>,
         binding: SubagentControlBindingV1,

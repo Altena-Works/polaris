@@ -71,13 +71,13 @@ impl SessionManagerStore {
         let root = Directory::open_owned(root_path)?;
         let _index_lock = Self::lock_family_index(&root)?;
         let index = Self::read_family_index(&root)?;
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         let directory = match root.child(child.as_str(), false) {
             Ok(_) => true,
             Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
         };
-        #[cfg(not(all(test, windows)))]
+        #[cfg(not(windows))]
         let directory = match std::fs::symlink_metadata(root.path().join(child.as_str())) {
             Ok(metadata) => {
                 if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
@@ -110,9 +110,9 @@ impl SessionManagerStore {
             return Err(StoreError::Corrupt("session switch child family mismatch"));
         }
         let child_root = root.ensure_child(child.as_str())?;
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         let store = Self::from_root(Arc::new(child_root))?;
-        #[cfg(not(all(test, windows)))]
+        #[cfg(not(windows))]
         let store = Self::open_owned(child_root.path())?;
         match store.load()? {
             Some(state) if state.sessions.len() == 1 && state.sessions.contains_key(child) => {}
@@ -168,9 +168,9 @@ impl SessionManagerStore {
         }
         let result = publish(child, &state)?;
         let child_root = root.ensure_child(child.as_str())?;
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         let child_store = Self::from_root(Arc::new(child_root))?;
-        #[cfg(not(all(test, windows)))]
+        #[cfg(not(windows))]
         let child_store = Self::open_owned(child_root.path())?;
         child_store.initialize(&SessionManagerV1::new(child.clone()))?;
         index.sessions.insert(child.clone(), child.clone());
@@ -201,9 +201,9 @@ impl SessionManagerStore {
         }
         let result = publish(child)?;
         let child_root = root.ensure_child(child.as_str())?;
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         let child_store = Self::from_root(Arc::new(child_root))?;
-        #[cfg(not(all(test, windows)))]
+        #[cfg(not(windows))]
         let child_store = Self::open_owned(child_root.path())?;
         child_store.initialize(&SessionManagerV1::new(child.clone()))?;
         index.sessions.insert(child.clone(), child.clone());
@@ -212,6 +212,34 @@ impl SessionManagerStore {
     }
 
     fn lock_family_index(root: &Directory) -> StoreResult<File> {
+        #[cfg(windows)]
+        {
+            if Self::read_family_index(root)?.is_some() {
+                let existing = root.open(INDEX_LOCK, false, false)?;
+                if !existing.metadata()?.is_empty() {
+                    return Err(StoreError::Corrupt("session family index lock"));
+                }
+            }
+            // Qualify every sibling before creating a lock in a legacy root.
+            for entry in root.windows_entries(4096)? {
+                let name = entry
+                    .name
+                    .to_str()
+                    .ok_or(StoreError::Corrupt("session family name"))?;
+                if matches!(name, INDEX | INDEX_LOCK) {
+                    if entry.child.is_some() {
+                        return Err(StoreError::Corrupt("session family index entry"));
+                    }
+                    if name == INDEX_LOCK
+                        && !root.open(INDEX_LOCK, false, false)?.metadata()?.is_empty()
+                    {
+                        return Err(StoreError::Corrupt("session family index lock"));
+                    }
+                } else if entry.child.is_none() || SessionId::new(name).is_err() {
+                    return Err(StoreError::Corrupt("session family entry"));
+                }
+            }
+        }
         let lock = open_or_create(root, INDEX_LOCK)?;
         match lock.try_lock() {
             Ok(()) => Ok(lock),
@@ -229,9 +257,9 @@ impl SessionManagerStore {
             && let Some(family) = index.sessions.get(current)
         {
             let family = root.child(family.as_str(), false)?;
-            #[cfg(all(test, windows))]
+            #[cfg(windows)]
             let store = Self::from_root(Arc::new(family))?;
-            #[cfg(not(all(test, windows)))]
+            #[cfg(not(windows))]
             let store = Self::open_owned(family.path())?;
             let state = store
                 .load()?
@@ -245,9 +273,9 @@ impl SessionManagerStore {
         let mut index = Self::scan_family_index(root)?;
         if let Some(family_id) = index.sessions.get(current) {
             let family = root.child(family_id.as_str(), false)?;
-            #[cfg(all(test, windows))]
+            #[cfg(windows)]
             let store = Self::from_root(Arc::new(family))?;
-            #[cfg(not(all(test, windows)))]
+            #[cfg(not(windows))]
             let store = Self::open_owned(family.path())?;
             let state = store
                 .load()?
@@ -257,9 +285,9 @@ impl SessionManagerStore {
         }
 
         let family = root.ensure_child(current.as_str())?;
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         let store = Self::from_root(Arc::new(family))?;
-        #[cfg(not(all(test, windows)))]
+        #[cfg(not(windows))]
         let store = Self::open_owned(family.path())?;
         let state = SessionManagerV1::new(current.clone());
         store.initialize(&state)?;
@@ -273,9 +301,9 @@ impl SessionManagerStore {
             version: 1,
             sessions: BTreeMap::new(),
         };
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         let entries = root.family_children(4096)?;
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         let entries = entries
             .into_iter()
             .map(|family| {
@@ -288,12 +316,12 @@ impl SessionManagerStore {
                 Ok((name, family))
             })
             .collect::<StoreResult<Vec<_>>>()?;
-        #[cfg(not(all(test, windows)))]
+        #[cfg(not(windows))]
         let entries = std::fs::read_dir(root.path())?;
         for entry in entries {
-            #[cfg(all(test, windows))]
+            #[cfg(windows)]
             let (name, family) = entry;
-            #[cfg(not(all(test, windows)))]
+            #[cfg(not(windows))]
             let name = {
                 let entry = entry?;
                 let file_type = entry.file_type()?;
@@ -310,11 +338,11 @@ impl SessionManagerStore {
             };
             let family_id =
                 SessionId::new(name).map_err(|_| StoreError::Corrupt("session family name"))?;
-            #[cfg(not(all(test, windows)))]
+            #[cfg(not(windows))]
             let family = root.child(family_id.as_str(), false)?;
-            #[cfg(all(test, windows))]
+            #[cfg(windows)]
             let store = Self::from_root(Arc::new(family))?;
-            #[cfg(not(all(test, windows)))]
+            #[cfg(not(windows))]
             let store = Self::open_owned(family.path())?;
             let Some(state) = store.load()? else {
                 continue;

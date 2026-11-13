@@ -10,12 +10,12 @@ use crate::workflow::{
     ImplementationPlanV1, MAX_WORKFLOW_ARTIFACT_BODY_BYTES, ProjectPrinciplesV1, TaskGraphV1,
     WorkflowArtifactGraphV1, WorkflowArtifactKindV1, validate_hash,
 };
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 use polaris_auth::protection::WindowsFamilyFile as File;
 use polaris_desktop_protocol::ids::ProjectId;
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-#[cfg(not(all(test, windows)))]
+#[cfg(not(windows))]
 use std::fs::File;
 use std::{
     io::{Read, Write},
@@ -51,12 +51,12 @@ impl WorkflowArtifactStore {
         Self::from_root(root, project)
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(super) fn from_root(_: Arc<Directory>, _: &ProjectId) -> StoreResult<Self> {
         Err(StoreError::UnsupportedPlatform)
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub(super) fn from_root(root: Arc<Directory>, project: &ProjectId) -> StoreResult<Self> {
         root.verify()?;
         let artifacts = root.ensure_child(ARTIFACTS_DIRECTORY)?;

@@ -6,7 +6,7 @@ use crate::workflow::{
     ActiveEvidenceArtifactsV1, ConvergenceInputV1, ObservedEvidenceSubjectV1,
     build_owner_convergence, validate_owner_convergence,
 };
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 use polaris_auth::protection::WindowsFamilyFile as File;
 use polaris_desktop_protocol::{
     ids::*,
@@ -15,7 +15,7 @@ use polaris_desktop_protocol::{
     snapshot::{ApprovalDecision, Draft, PendingApproval, Run},
 };
 use polaris_provider::Message;
-#[cfg(not(all(test, windows)))]
+#[cfg(not(windows))]
 use std::fs::File;
 use std::{fs, io::Write, sync::Arc};
 use tempfile::TempDir;
@@ -683,12 +683,12 @@ impl DesktopRoot {
         self.backing.directory.identity()
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub fn open_owned(_: &std::path::Path) -> StoreResult<Self> {
         Err(StoreError::UnsupportedPlatform)
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn open_owned(path: &std::path::Path) -> StoreResult<Self> {
         Ok(Self {
             backing: StoreRoot {

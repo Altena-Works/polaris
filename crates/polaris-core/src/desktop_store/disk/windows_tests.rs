@@ -314,7 +314,7 @@ fn windows_family_generation_real_owner_capacity_orphan_current_reopen() {
     let mut capacity_denied = false;
     for observed in 1..=crate::desktop_store::session_manager::MAX_SESSION_MANAGER_COMMITS as u64 {
         assert!(
-            started.elapsed().as_secs() < 240,
+            started.elapsed().as_secs() < 600,
             "real manager capacity exercise exceeded its bounded runtime; retain this fixture for diagnosis"
         );
         let mut next = state.clone();

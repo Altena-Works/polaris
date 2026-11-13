@@ -455,9 +455,9 @@ impl SessionManagerStore {
                     suffix += 1;
                     continue;
                 }
-                #[cfg(all(test, windows))]
+                #[cfg(windows)]
                 generations.rename_child_no_clobber("1", &orphan)?;
-                #[cfg(not(all(test, windows)))]
+                #[cfg(not(windows))]
                 std::fs::rename(
                     generations.path().join("1"),
                     generations.path().join(orphan),
@@ -532,9 +532,9 @@ impl SessionManagerStore {
         write_immutable(&self.directory, &temporary, &bytes)?;
         #[cfg(test)]
         seal_fault(7)?;
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         self.directory.replace(&temporary, CURRENT)?;
-        #[cfg(not(all(test, windows)))]
+        #[cfg(not(windows))]
         std::fs::rename(
             self.directory.path().join(&temporary),
             self.directory.path().join(CURRENT),

@@ -11,12 +11,14 @@ use std::{
     path::Path,
 };
 
-#[cfg(all(test, windows))]
-use polaris_auth::protection::{WindowsFamilyDirectory, WindowsFamilyFile as File};
-#[cfg(not(all(test, windows)))]
+#[cfg(windows)]
+use polaris_auth::protection::{
+    WindowsFamilyDirectory, WindowsFamilyEntry, WindowsFamilyFile as File,
+};
+#[cfg(not(windows))]
 use std::fs::File;
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 fn windows_error(error: polaris_auth::AuthError) -> StoreError {
     match error {
         polaris_auth::AuthError::Io(error) => StoreError::Io(error),
@@ -58,9 +60,9 @@ pub(super) fn supported() -> StoreResult<()> {
 /// An owned directory capability. All child I/O is relative to its pinned fd.
 pub(super) struct Directory {
     path: std::path::PathBuf,
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     file: File,
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     file: WindowsFamilyDirectory,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     migration_mount: Option<std::sync::Arc<polaris_mcp::NativeMountIdentityV2>>,
@@ -146,7 +148,7 @@ impl Directory {
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(super) fn rename_child_no_clobber(&self, source: &str, target: &str) -> StoreResult<()> {
         self.verify()?;
         self.file
@@ -166,7 +168,7 @@ impl Directory {
         this.check_path_identity()?;
         Ok(this)
     }
-    #[cfg(all(not(unix), not(all(test, windows))))]
+    #[cfg(all(not(unix), not(windows)))]
     pub(super) fn open_owned(_: &Path) -> StoreResult<Self> {
         Err(StoreError::UnsupportedPlatform)
     }
@@ -179,11 +181,11 @@ impl Directory {
         owned_metadata(&metadata, true)?;
         Ok((metadata.dev(), metadata.ino()))
     }
-    #[cfg(all(not(unix), not(all(test, windows))))]
+    #[cfg(all(not(unix), not(windows)))]
     pub(super) fn identity(&self) -> StoreResult<(u64, u64)> {
         Err(StoreError::UnsupportedPlatform)
     }
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub(super) fn verify(&self) -> StoreResult<()> {
         let current = Self::open_owned(&self.path)?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -258,11 +260,11 @@ impl Directory {
         }
         self.child(name, false)
     }
-    #[cfg(all(not(unix), not(all(test, windows))))]
+    #[cfg(all(not(unix), not(windows)))]
     pub(super) fn ensure_child(&self, _: &str) -> StoreResult<Self> {
         Err(StoreError::UnsupportedPlatform)
     }
-    #[cfg(all(not(unix), not(all(test, windows))))]
+    #[cfg(all(not(unix), not(windows)))]
     pub(super) fn child(&self, _: &str, _: bool) -> StoreResult<Self> {
         Err(StoreError::UnsupportedPlatform)
     }
@@ -295,7 +297,7 @@ impl Directory {
         self.verify()?;
         Ok(file)
     }
-    #[cfg(all(not(unix), not(all(test, windows))))]
+    #[cfg(all(not(unix), not(windows)))]
     pub(super) fn open(&self, _: &str, _: bool, _: bool) -> StoreResult<File> {
         Err(StoreError::UnsupportedPlatform)
     }
@@ -315,7 +317,7 @@ impl Directory {
         }
         Ok(())
     }
-    #[cfg(all(not(unix), not(all(test, windows))))]
+    #[cfg(all(not(unix), not(windows)))]
     pub(super) fn remove_next(&self) -> StoreResult<()> {
         Err(StoreError::UnsupportedPlatform)
     }
@@ -359,15 +361,15 @@ impl Directory {
         }
         self.verify()
     }
-    #[cfg(all(not(unix), not(all(test, windows))))]
+    #[cfg(all(not(unix), not(windows)))]
     pub(super) fn replace(&self, _: &str, _: &str) -> StoreResult<()> {
         Err(StoreError::UnsupportedPlatform)
     }
-    #[cfg(all(not(unix), not(all(test, windows))))]
+    #[cfg(all(not(unix), not(windows)))]
     pub(super) fn publish_next(&self) -> StoreResult<()> {
         Err(StoreError::UnsupportedPlatform)
     }
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub(super) fn sync(&self) -> StoreResult<()> {
         self.verify()?;
         record_m2a_mutation(1);
@@ -406,7 +408,7 @@ impl Directory {
             }
         }
     }
-    #[cfg(all(not(unix), not(all(test, windows))))]
+    #[cfg(all(not(unix), not(windows)))]
     pub(super) fn link_no_replace(&self, _: &str, _: &str) -> StoreResult<bool> {
         Err(StoreError::UnsupportedPlatform)
     }
@@ -422,26 +424,28 @@ impl Directory {
         }
         self.verify()
     }
-    #[cfg(all(not(unix), not(all(test, windows))))]
+    #[cfg(all(not(unix), not(windows)))]
     pub(super) fn unlink_file(&self, _: &str) -> StoreResult<()> {
         Err(StoreError::UnsupportedPlatform)
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(super) fn open_owned(path: &Path) -> StoreResult<Self> {
+        crate::windows_fs::verify_store_entry(path)?;
         Ok(Self {
             path: path.to_owned(),
             file: WindowsFamilyDirectory::open_existing(path).map_err(windows_error)?,
         })
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(super) fn verify(&self) -> StoreResult<()> {
+        crate::windows_fs::verify_store_entry(&self.path)?;
         self.file.revalidate().map_err(windows_error)
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(super) fn identity(&self) -> StoreResult<(u64, u64)> {
         self.file.legacy_identity().map_err(windows_error)
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(super) fn child(&self, name: &str, create: bool) -> StoreResult<Self> {
         self.verify()?;
         if create {
@@ -459,7 +463,7 @@ impl Directory {
             file,
         })
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(super) fn ensure_child(&self, name: &str) -> StoreResult<Self> {
         match self.child(name, true) {
             Ok(child) => Ok(child),
@@ -469,8 +473,9 @@ impl Directory {
             Err(error) => Err(error),
         }
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(super) fn open(&self, name: &str, write: bool, create: bool) -> StoreResult<File> {
+        self.verify()?;
         if create {
             record_m2a_mutation(2);
         }
@@ -478,23 +483,27 @@ impl Directory {
             .open_file(std::ffi::OsStr::new(name), write, create)
             .map_err(windows_error)
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(super) fn open_mutable(&self, name: &str) -> StoreResult<File> {
+        self.verify()?;
         self.file
             .open_mutable_file(std::ffi::OsStr::new(name))
             .map_err(windows_error)
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(super) fn sync(&self) -> StoreResult<()> {
         self.verify()?;
         record_m2a_mutation(1);
         self.file.sync_all().map_err(windows_error)
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
+    pub(super) fn windows_entries(&self, maximum: usize) -> StoreResult<Vec<WindowsFamilyEntry>> {
+        self.verify()?;
+        self.file.entries(maximum).map_err(windows_error)
+    }
+    #[cfg(windows)]
     pub(super) fn family_children(&self, maximum: usize) -> StoreResult<Vec<Self>> {
-        self.file
-            .entries(maximum)
-            .map_err(windows_error)?
+        self.windows_entries(maximum)?
             .into_iter()
             .filter_map(|entry| {
                 entry.child.map(|file| {
@@ -506,34 +515,75 @@ impl Directory {
             })
             .collect()
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(super) fn remove_next(&self) -> StoreResult<()> {
+        #[cfg(test)]
         M2A_REMOVE_NEXT_CALLS.with(|n| n.set(n.get() + 1));
         match self.unlink_file("state.next") {
             Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             result => result,
         }
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(super) fn publish_next(&self) -> StoreResult<()> {
         self.replace("state.next", "state.json")
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(super) fn replace(&self, source: &str, target: &str) -> StoreResult<()> {
+        self.verify()?;
         record_m2a_mutation(2);
         self.file
             .replace(std::ffi::OsStr::new(source), std::ffi::OsStr::new(target))
             .map_err(windows_error)
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(super) fn link_no_replace(&self, source: &str, target: &str) -> StoreResult<bool> {
+        self.verify()?;
         record_m2a_mutation(2);
         self.file
             .link_no_replace(std::ffi::OsStr::new(source), std::ffi::OsStr::new(target))
             .map_err(windows_error)
     }
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
+    pub(super) fn preflight_manager_owner(&self) -> StoreResult<()> {
+        let entries = self.windows_entries(65_536)?;
+        let owner = entries
+            .iter()
+            .find(|entry| entry.name == std::ffi::OsStr::new("owner.lock"));
+        match owner {
+            Some(entry)
+                if entry.child.is_none()
+                    && self
+                        .open("owner.lock", false, false)?
+                        .metadata()?
+                        .is_empty() =>
+            {
+                Ok(())
+            }
+            None if entries.is_empty() => Ok(()),
+            _ => Err(StoreError::Corrupt("session manager owner lock")),
+        }
+    }
+    #[cfg(windows)]
+    pub(super) fn move_no_replace(&self, source: &str, target: &str) -> StoreResult<bool> {
+        self.verify()?;
+        record_m2a_mutation(2);
+        match self
+            .file
+            .rename_file_no_clobber(std::ffi::OsStr::new(source), std::ffi::OsStr::new(target))
+        {
+            Ok(_) => Ok(true),
+            Err(polaris_auth::AuthError::Io(error))
+                if error.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(windows_error(error)),
+        }
+    }
+    #[cfg(windows)]
     pub(super) fn unlink_file(&self, name: &str) -> StoreResult<()> {
+        self.verify()?;
         record_m2a_mutation(2);
         self.file
             .unlink_file(std::ffi::OsStr::new(name))
@@ -603,7 +653,7 @@ fn owned_metadata(meta: &fs::Metadata, directory: bool) -> StoreResult<()> {
     Ok(())
 }
 pub(super) fn same(a: &File, b: &File) -> StoreResult<()> {
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     {
         if a.identity()? != b.identity()? {
             return Err(StoreError::RecoveryRequired);
@@ -620,7 +670,7 @@ pub(super) fn same(a: &File, b: &File) -> StoreResult<()> {
         }
         Ok(())
     }
-    #[cfg(all(not(unix), not(all(test, windows))))]
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = (a, b);
         Err(StoreError::UnsupportedPlatform)
