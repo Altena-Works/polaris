@@ -399,6 +399,28 @@ impl ProjectMutationLeaseBindingV1 {
 }
 
 impl ProjectMutationLeaseV1 {
+    #[cfg(windows)]
+    pub(crate) fn verify_windows_project(
+        &self,
+        project: &Path,
+    ) -> Result<(), ProjectMutationError> {
+        self._guard.0.verify(&self.store_root)?;
+        let held = self
+            ._guard
+            .0
+            .store
+            .project
+            .as_ref()
+            .ok_or_else(|| ProjectMutationError::InvalidStore(project.into()))?;
+        held.revalidate().map_err(|e| windows_error(e, project))?;
+        let named = WindowsPinnedDirectory::open_existing(project)
+            .map_err(|e| windows_error(e, project))?;
+        if held.identity() != named.identity() {
+            return Err(ProjectMutationError::InvalidStore(project.into()));
+        }
+        Ok(())
+    }
+
     /// Complete Windows identity; the Unix-shaped tuple below is compatibility
     /// metadata and must not be used as Windows mutation authority.
     #[cfg(windows)]

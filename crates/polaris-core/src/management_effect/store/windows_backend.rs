@@ -16,7 +16,7 @@ use std::{
 type Result<T> = std::result::Result<T, ManagementEffectStoreError>;
 type Version = (WindowsFileIdentity, u64, i64, i64);
 
-fn error(error: AuthError) -> ManagementEffectStoreError {
+pub(super) fn error(error: AuthError) -> ManagementEffectStoreError {
     match error {
         AuthError::Io(error) => error.into(),
         AuthError::Busy => std::io::Error::from(std::io::ErrorKind::WouldBlock).into(),
@@ -42,6 +42,7 @@ pub(super) struct WindowsStoreV1 {
     root: Arc<WindowsFamilyDirectory>,
     path: PathBuf,
     state_path: PathBuf,
+    recovery_request: Option<PrepareManagementEffectV1>,
 }
 impl std::fmt::Debug for WindowsStoreV1 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -146,7 +147,7 @@ pub(super) struct PinnedManagementFileV1 {
     pub(super) bytes: Vec<u8>,
     version: Version,
 }
-fn bytes(file: &WindowsFamilyFile, maximum: u64) -> Result<Vec<u8>> {
+pub(super) fn bytes(file: &WindowsFamilyFile, maximum: u64) -> Result<Vec<u8>> {
     let before = file.version()?;
     if before.1 > maximum {
         return Err(ManagementEffectStoreError::StoreFull);
@@ -349,6 +350,7 @@ impl ManagementEffectStoreV1 {
             ManagementEffectLimitsV1::default(),
             true,
             Some(project_pin),
+            None,
         )?
         .ok_or(ManagementEffectStoreError::InvalidStore)
     }
@@ -362,7 +364,7 @@ impl ManagementEffectStoreV1 {
         if lease.store_root() != expected {
             return Err(ManagementEffectStoreError::WrongProjectLease);
         }
-        Self::windows_open(state, scope, lease, limits, true, None)?
+        Self::windows_open(state, scope, lease, limits, true, None, None)?
             .ok_or(ManagementEffectStoreError::InvalidStore)
     }
     fn windows_open(
@@ -372,6 +374,7 @@ impl ManagementEffectStoreV1 {
         limits: ManagementEffectLimitsV1,
         create: bool,
         project: Option<WindowsPinnedDirectory>,
+        recovery_request: Option<PrepareManagementEffectV1>,
     ) -> Result<Option<Self>> {
         crate::windows_fs::verify_store_entry(state)?;
         validate_limits(limits)?;
@@ -417,6 +420,7 @@ impl ManagementEffectStoreV1 {
                 root,
                 path: root_path,
                 state_path: state.into(),
+                recovery_request,
             })),
         };
         if create {
@@ -452,6 +456,21 @@ impl ManagementEffectStoreV1 {
         let lease = lease
             .mutation()
             .map_err(|_| ManagementEffectStoreError::WrongProjectLease)?;
+        Self::inspect_windows_history(
+            project,
+            state,
+            lease,
+            ManagementEffectLimitsV1::default(),
+            None,
+        )
+    }
+    fn inspect_windows_history(
+        project: &Path,
+        state: &Path,
+        lease: &ProjectMutationLeaseV1,
+        limits: ManagementEffectLimitsV1,
+        recovery_request: Option<PrepareManagementEffectV1>,
+    ) -> Result<ManagementEffectInspectOpenV1> {
         let project_pin = WindowsPinnedDirectory::open_existing(project).map_err(error)?;
         let project = fs::canonicalize(project)?;
         let scope = ManagementEffectHashV1::digest(project.as_os_str().as_encoded_bytes());
@@ -459,9 +478,10 @@ impl ManagementEffectStoreV1 {
             state,
             scope,
             lease,
-            ManagementEffectLimitsV1::default(),
+            limits,
             false,
             Some(project_pin),
+            recovery_request,
         )?
         else {
             return Ok(ManagementEffectInspectOpenV1::Absent);
@@ -561,6 +581,10 @@ impl ManagementEffectInspectV1 {
 }
 
 impl ManagementEffectStoreV1 {
+    pub(super) fn windows_state_identity(&self) -> Result<WindowsFileIdentity> {
+        self.windows()?.directory(&self.root)?;
+        Ok(self.windows()?.state.identity())
+    }
     pub(super) fn w_open(&self, path: &Path, write: bool) -> Result<WindowsFamilyFile> {
         self.windows()?.open(path, write)
     }
@@ -587,5 +611,207 @@ impl ManagementEffectStoreV1 {
     }
     pub(super) fn w_replace(&self, source: &Path, target: &Path) -> Result<()> {
         self.windows()?.replace(source, target)
+    }
+}
+
+pub(super) fn require_existing_inventory(
+    store: &ManagementEffectStoreV1,
+    effect: &ManagementEffectSnapshotV1,
+) -> Result<()> {
+    let request = &effect.request;
+    if matches!(request.inventory.encoded().as_str(), "C12" | "D27")
+        && let Some(expected) = &store.windows()?.recovery_request
+        && (request == expected
+            || request.operation_id != expected.operation_id && effect.state.is_terminal())
+    {
+        // Closed prior history is data only; the active operation must match
+        // its entire request. Every new prepare still uses require_inventory.
+        return Ok(());
+    }
+    require_inventory(request)
+}
+pub(super) fn repair_joined_tail(
+    pin: &PinnedManagementFileV1,
+    offset: u64,
+    hash: ManagementEffectHashV1,
+) -> Result<()> {
+    verify_file(pin)?;
+    let prefix = pin
+        .bytes
+        .get(..usize::try_from(offset).map_err(|_| ManagementEffectStoreError::CorruptJournal)?)
+        .ok_or(ManagementEffectStoreError::CorruptJournal)?;
+    if ManagementEffectHashV1::digest(prefix) != hash {
+        return Err(ManagementEffectStoreError::CorruptJournal);
+    }
+    let file = pin
+        .parent
+        .open_file(OsStr::new(&pin.name), true, false)
+        .map_err(error)?;
+    if file.version()? != pin.version || bytes(&file, pin.evidence.length)? != pin.bytes {
+        return Err(ManagementEffectStoreError::StaleEffect);
+    }
+    file.set_len(offset)?;
+    file.sync_all()?;
+    pin.parent.sync_all().map_err(error)?;
+    if ManagementEffectHashV1::digest(&bytes(&file, offset)?) != hash {
+        return Err(ManagementEffectStoreError::CorruptJournal);
+    }
+    Ok(())
+}
+fn native_join_error(
+    error: crate::apply_intent::generic_join::GenericJoinError,
+) -> ManagementEffectStoreError {
+    match error {
+        crate::apply_intent::generic_join::GenericJoinError::Intent(error) => error.into(),
+        crate::apply_intent::generic_join::GenericJoinError::Mismatch => {
+            ManagementEffectStoreError::RequestConflict
+        }
+    }
+}
+impl JoinedManagementEffectRecoveryV1 {
+    /// Inspect one existing joined record; no intent or management files are created.
+    /// `None` means no active join, not global idle admission.
+    pub fn inspect_windows_at_state_dir(
+        project: &Path,
+        state: &Path,
+        lease: &ProjectMutationLeaseV1,
+        limits: ManagementEffectLimitsV1,
+    ) -> Result<Option<Self>> {
+        use crate::apply_intent::{InspectedApplyIntentV1, generic_join};
+        lease
+            .verify_windows_project(project)
+            .map_err(|_| ManagementEffectStoreError::WrongProjectLease)?;
+        let intent = InspectedApplyIntentV1::inspect_active_windows(state, lease)?;
+        InspectedApplyIntentV1::verify_windows_no_staging(state, lease)?;
+        let Some(intent) = intent else {
+            return Ok(None);
+        };
+        let expected =
+            generic_join::management_request(intent.descriptor()).map_err(native_join_error)?;
+        let canonical = fs::canonicalize(project)?;
+        if expected.scope.project
+            != ManagementEffectHashV1::digest(canonical.as_os_str().as_encoded_bytes())
+        {
+            return Err(ManagementEffectStoreError::WrongProjectScope);
+        }
+        let ManagementEffectInspectOpenV1::Present(inspected) =
+            ManagementEffectStoreV1::inspect_windows_history(
+                project,
+                state,
+                lease,
+                limits,
+                Some(expected),
+            )?
+        else {
+            return Err(ManagementEffectStoreError::RequestConflict);
+        };
+        inspected.join_recovery_windows(&intent, lease).map(Some)
+    }
+    /// Records an interrupted outcome only. This never dispatches C12/D27 work.
+    pub fn recover_windows(
+        self,
+        lease: &ProjectMutationLeaseV1,
+    ) -> Result<VerifiedManagementEffectEventV1> {
+        self.recover(lease).map(|(_, event)| event)
+    }
+}
+
+impl ManagementEffectInspectV1 {
+    fn join_recovery_windows(
+        self,
+        intent: &crate::apply_intent::InspectedApplyIntentV1,
+        lease: &ProjectMutationLeaseV1,
+    ) -> Result<JoinedManagementEffectRecoveryV1> {
+        use crate::apply_intent::generic_join;
+        self.store.check_lease(lease)?;
+        self.verify_pins()?;
+        if intent.windows_state_identity()? != self.store.windows()?.state.identity() {
+            return Err(ManagementEffectStoreError::WrongProjectLease);
+        }
+        if intent.latest().phase.is_terminal() {
+            return Err(ManagementEffectStoreError::RequestConflict);
+        }
+        let operation_id = intent.descriptor().management_operation_id;
+        if self.snapshots.values().any(|effect| {
+            effect.request.operation_id != operation_id && effect.state.blocks_new_work()
+        }) {
+            return Err(ManagementEffectStoreError::RequestConflict);
+        }
+        let snapshot = self
+            .snapshots
+            .get(&operation_id)
+            .ok_or(ManagementEffectStoreError::RequestConflict)?;
+        let verified = self
+            .latest_event_evidence(operation_id, snapshot)?
+            .ok_or(ManagementEffectStoreError::RequestConflict)?;
+        if generic_join::verify_generic_join(intent, snapshot, &verified).is_err() {
+            use crate::apply_intent::ApplyPhaseV1;
+            let request =
+                generic_join::management_request(intent.descriptor()).map_err(native_join_error)?;
+            if snapshot.request != request {
+                return Err(ManagementEffectStoreError::RequestConflict);
+            }
+            let prior_event = match (&verified.event, intent.latest().phase) {
+                (
+                    JournalEventV1::OutcomeUnknown {
+                        reason: ManagementUnknownReasonV1::ProcessRestart,
+                        ..
+                    },
+                    ApplyPhaseV1::EffectStarted,
+                ) => JournalEventV1::EffectStarted { operation_id },
+                (
+                    JournalEventV1::Denied { .. },
+                    ApplyPhaseV1::Prepared | ApplyPhaseV1::RecoveryPrepared,
+                ) => JournalEventV1::Prepared {
+                    request: request.clone(),
+                },
+                _ => return Err(ManagementEffectStoreError::RequestConflict),
+            };
+            let prior = if let Some((generation, event_hash, sequence)) = intent
+                .generations
+                .iter()
+                .rev()
+                .find_map(|record| record.generation.evidence.generic_evidence())
+            {
+                self.event_evidence(
+                    operation_id,
+                    ManagementEffectEventEvidenceV1 {
+                        generation,
+                        event_hash,
+                        sequence,
+                    },
+                    &prior_event,
+                )?
+                .ok_or(ManagementEffectStoreError::RequestConflict)?
+            } else if intent.latest().phase == ApplyPhaseV1::Prepared {
+                self.events
+                    .values()
+                    .find(|event| event.event == prior_event)
+                    .cloned()
+                    .ok_or(ManagementEffectStoreError::RequestConflict)?
+            } else {
+                return Err(ManagementEffectStoreError::RequestConflict);
+            };
+            if (prior.evidence.generation, prior.evidence.sequence)
+                >= (verified.evidence.generation, verified.evidence.sequence)
+            {
+                return Err(ManagementEffectStoreError::RequestConflict);
+            }
+        }
+        let generic_request = snapshot.request.clone();
+        let token = JoinedManagementEffectRecoveryV1 {
+            operation_id,
+            descriptor_hash: intent.descriptor().descriptor_hash()?,
+            intent_sequence: intent.latest().sequence,
+            intent_record_hash: intent.latest().record_hash()?,
+            generic_request,
+            generic_verified_event: verified,
+            inspect_cursor: self.cursor(),
+            complete_prefix_hash: self.complete_prefix_hash,
+            tail: self.tail,
+            native_intent: intent.clone(),
+            inspected: self,
+        };
+        Ok(token)
     }
 }

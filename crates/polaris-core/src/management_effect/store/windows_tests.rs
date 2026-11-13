@@ -904,3 +904,80 @@ fn windows_management_effect_native_runtime_refusals_preserve_journal() {
     ));
     assert_eq!(fs::read(&store.journal_path).unwrap(), denied);
 }
+
+#[test]
+fn windows_joined_seal_native_all_fault_boundaries_resume_exactly() {
+    for point in 1..=9 {
+        let (project, state, owner) = native_fixture(&format!("joined-fault-{point}"));
+        let lease = owner.try_mutation().unwrap();
+        let store = ManagementEffectStoreV1::open_at_state_dir(&project, &state, &lease).unwrap();
+        let prepared = native_prepare(&store, &lease, 1);
+        store.start(&lease, &prepared).unwrap();
+        let original = fs::read(&store.journal_path).unwrap();
+        let _guard = store.lock_owner().unwrap();
+        let snapshot = store.load().unwrap();
+        let root = std::sync::Arc::new(
+            polaris_auth::protection::WindowsFamilyDirectory::open_existing(&store.root).unwrap(),
+        );
+        generation::fail_seal_once_at(point);
+        assert!(
+            store
+                .seal_generation_joined(&lease, &root, &snapshot)
+                .is_err()
+        );
+        store
+            .seal_generation_joined(&lease, &root, &snapshot)
+            .unwrap();
+        assert_eq!(store.active_generation().unwrap().number, 1);
+        assert_eq!(fs::read(&store.journal_path).unwrap(), original);
+        assert!(!store.root.join("generations/.seal-1.v1.tmp").exists());
+        assert!(!store.root.join(".CURRENT-1.v1.tmp").exists());
+    }
+}
+#[test]
+fn windows_joined_seal_native_foreign_prefix_refuses_without_repair() {
+    use std::io::Write;
+    let (project, state, owner) = native_fixture("joined-prefix");
+    let lease = owner.try_mutation().unwrap();
+    let store = ManagementEffectStoreV1::open_at_state_dir(&project, &state, &lease).unwrap();
+    let prepared = native_prepare(&store, &lease, 1);
+    store.start(&lease, &prepared).unwrap();
+    let _guard = store.lock_owner().unwrap();
+    let snapshot = store.load().unwrap();
+    let root = std::sync::Arc::new(
+        polaris_auth::protection::WindowsFamilyDirectory::open_existing(&store.root).unwrap(),
+    );
+    generation::fail_seal_once_at(1);
+    assert!(
+        store
+            .seal_generation_joined(&lease, &root, &snapshot)
+            .is_err()
+    );
+    let stage = root
+        .child("generations".as_ref(), false)
+        .unwrap()
+        .child(".seal-1.v1.tmp".as_ref(), false)
+        .unwrap();
+    {
+        let mut file = stage
+            .open_file("archive.v1.json".as_ref(), true, true)
+            .unwrap();
+        file.write_all(b"!").unwrap();
+        file.sync_all().unwrap();
+    }
+    let before = fs::read(&store.journal_path).unwrap();
+    assert!(matches!(
+        store.seal_generation_joined(&lease, &root, &snapshot),
+        Err(ManagementEffectStoreError::ForeignPrefix)
+    ));
+    assert_eq!(fs::read(&store.journal_path).unwrap(), before);
+    assert_eq!(
+        fs::read(
+            store
+                .root
+                .join("generations/.seal-1.v1.tmp/archive.v1.json")
+        )
+        .unwrap(),
+        b"!"
+    );
+}

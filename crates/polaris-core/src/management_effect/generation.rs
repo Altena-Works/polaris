@@ -4,6 +4,9 @@ use super::*;
 #[cfg(unix)]
 #[path = "generation/migration_v2.rs"]
 mod migration_v2;
+#[cfg(windows)]
+#[path = "generation/windows_joined.rs"]
+mod windows_joined;
 #[cfg(unix)]
 pub use migration_v2::{
     CurrentV2, ManagementMigrationAnchorV2, ManagementMigrationAnchorsV2,

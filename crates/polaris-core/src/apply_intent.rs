@@ -15,6 +15,8 @@ use std::path::Path;
 #[path = "apply_intent/windows.rs"]
 mod windows;
 
+pub(crate) mod generic_join;
+
 pub const MAX_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_INTENT_GENERATION_BYTES: u64 = 65_536;
 pub const MAX_INTENT_GENERATIONS: u64 = 12;

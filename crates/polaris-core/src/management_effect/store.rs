@@ -97,6 +97,9 @@ pub enum ManagementEffectStoreError {
     Serialization(#[from] serde_json::Error),
     #[error("management effect store is not private and owned")]
     InvalidStore,
+    #[cfg(windows)]
+    #[error(transparent)]
+    NativeIntent(#[from] crate::apply_intent::ApplyIntentError),
     #[error("management effect journal is corrupt")]
     CorruptJournal,
     #[error("management effect journal contains a torn tail")]
@@ -214,7 +217,7 @@ pub struct ManagementEffectInspectV1 {
 
 /// Only the shared owner can construct a token after the full intent join.
 #[derive(Debug)]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub struct JoinedManagementEffectRecoveryV1 {
     inspected: ManagementEffectInspectV1,
     operation_id: ManagementOperationIdV1,
@@ -226,9 +229,11 @@ pub struct JoinedManagementEffectRecoveryV1 {
     inspect_cursor: ManagementEffectCursorV1,
     complete_prefix_hash: ManagementEffectHashV1,
     tail: ManagementEffectTailV1,
+    #[cfg(windows)]
+    native_intent: crate::apply_intent::InspectedApplyIntentV1,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl JoinedManagementEffectRecoveryV1 {
     pub(crate) fn requires_generation_seal(&self) -> Result<bool, ManagementEffectStoreError> {
         let inspected = &self.inspected;
@@ -271,7 +276,18 @@ impl JoinedManagementEffectRecoveryV1 {
         (ManagementEffectStoreV1, VerifiedManagementEffectEventV1),
         ManagementEffectStoreError,
     > {
+        #[cfg(windows)]
+        {
+            self.native_intent.verify_windows_snapshot()?;
+            if self.native_intent.windows_state_identity()?
+                != self.inspected.store.windows_state_identity()?
+            {
+                return Err(ManagementEffectStoreError::WrongProjectLease);
+            }
+        }
         let inspected = self.inspected;
+        #[cfg(windows)]
+        let mut inspected = inspected;
         inspected.store.check_lease(lease)?;
         inspected.verify_pins()?;
         let snapshot = inspected
@@ -299,32 +315,44 @@ impl JoinedManagementEffectRecoveryV1 {
                 .files
                 .get(&relative)
                 .ok_or(ManagementEffectStoreError::CorruptJournal)?;
-            let fd = unsafe {
-                libc::openat(
-                    pinned.parent.as_raw_fd(),
-                    pinned.name.as_ptr(),
-                    libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-                )
-            };
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            let file = unsafe { File::from_raw_fd(fd) };
-            verify_management_entry(&pinned.parent, &pinned.name, &file)?;
-            let meta = file.metadata()?;
-            if (meta.dev(), meta.ino()) != (pinned.evidence.device, pinned.evidence.inode)
-                || management_file_bytes(&file, pinned.evidence.length)? != pinned.bytes
+            #[cfg(unix)]
             {
-                return Err(ManagementEffectStoreError::StaleEffect);
+                let fd = unsafe {
+                    libc::openat(
+                        pinned.parent.as_raw_fd(),
+                        pinned.name.as_ptr(),
+                        libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                    )
+                };
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                let file = unsafe { File::from_raw_fd(fd) };
+                verify_management_entry(&pinned.parent, &pinned.name, &file)?;
+                let meta = file.metadata()?;
+                if (meta.dev(), meta.ino()) != (pinned.evidence.device, pinned.evidence.inode)
+                    || management_file_bytes(&file, pinned.evidence.length)? != pinned.bytes
+                {
+                    return Err(ManagementEffectStoreError::StaleEffect);
+                }
+                file.set_len(offset)?;
+                file.sync_all()?;
+                pinned.parent.sync_all()?;
+                if ManagementEffectHashV1::digest(&management_file_bytes(&file, offset)?)
+                    != self.complete_prefix_hash
+                {
+                    return Err(ManagementEffectStoreError::CorruptJournal);
+                }
             }
-            file.set_len(offset)?;
-            file.sync_all()?;
-            pinned.parent.sync_all()?;
-            if ManagementEffectHashV1::digest(&management_file_bytes(&file, offset)?)
-                != self.complete_prefix_hash
-            {
-                return Err(ManagementEffectStoreError::CorruptJournal);
-            }
+            #[cfg(windows)]
+            windows_backend::repair_joined_tail(pinned, offset, self.complete_prefix_hash)?;
+        }
+        // Native stage/pointer publication consumes these already verified
+        // no-delete snapshots. Keep the root, intent proof and owner lock held.
+        #[cfg(windows)]
+        {
+            inspected.files.clear();
+            inspected.windows_directories.clear();
         }
         let mut state = inspected.store.load()?;
         if state.cursor() != self.inspect_cursor {
@@ -358,6 +386,8 @@ impl JoinedManagementEffectRecoveryV1 {
                 return Err(ManagementEffectStoreError::StoreFull);
             }
         }
+        #[cfg(windows)]
+        self.native_intent.verify_windows_snapshot()?;
         let event = match snapshot.state {
             ManagementEffectStateV1::EffectStarted => inspected.store.append(
                 lease,
@@ -2590,7 +2620,7 @@ impl ManagementEffectStoreV1 {
         }
         #[cfg(windows)]
         for effect in state.effects.values() {
-            windows_backend::require_inventory(&effect.request)?;
+            windows_backend::require_existing_inventory(self, effect)?;
         }
         Ok(state)
     }

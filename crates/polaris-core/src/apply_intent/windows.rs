@@ -154,6 +154,38 @@ impl IntentArtifacts for Reader {
 }
 
 impl InspectedApplyIntentV1 {
+    pub(crate) fn windows_state_identity(
+        &self,
+    ) -> Result<polaris_auth::protection::WindowsFileIdentity> {
+        self.verify_windows_snapshot()?;
+        Ok(self
+            .native_proof
+            .as_ref()
+            .expect("verified proof")
+            .ancestors[0]
+            .identity())
+    }
+    pub(crate) fn verify_windows_no_staging(
+        state: &Path,
+        lease: &ProjectMutationLeaseV1,
+    ) -> Result<()> {
+        crate::windows_fs::verify_store_entry(state)?;
+        ProjectReadLeaseV1::Mutation(lease)
+            .verify(state)
+            .map_err(|_| ApplyIntentError::Invalid("native project lease"))?;
+        let state_pin = WindowsFamilyDirectory::open_existing(state).map_err(error)?;
+        let root = match state_pin.child(OsStr::new("apply-intents-v1"), false) {
+            Ok(root) => root,
+            Err(AuthError::Io(io)) if io.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(value) => return Err(error(value)),
+        };
+        let staging = root.child(OsStr::new("staging"), false).map_err(error)?;
+        if !names(&staging, 1)?.is_empty() {
+            return Err(ApplyIntentError::Invalid("staging apply intent"));
+        }
+        Ok(())
+    }
+
     /// Reads existing evidence only. This does not dispatch or authorize an apply.
     pub fn inspect_active_windows(
         state: &Path,

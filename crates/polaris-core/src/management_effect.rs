@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fmt, str::FromStr};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use store::JoinedManagementEffectRecoveryV1;
 pub use store::{
     ManagementEffectCapacityV1, ManagementEffectInspectOpenV1, ManagementEffectInspectV1,
