@@ -9,11 +9,12 @@ use crate::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     io::{Read, Seek, SeekFrom, Write},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 
@@ -66,20 +67,54 @@ impl WindowsCredentialVersion {
 #[derive(Default)]
 struct State {
     // Retain old identities after replacement/deletion for reader protection.
-    identities: Vec<WindowsFileIdentity>,
+    identities: BTreeSet<WindowsFileIdentity>,
+    paths: BTreeSet<PathBuf>,
     failed: bool,
 }
 impl State {
     fn remember(&mut self, file: &WindowsFamilyFile) -> Result<(), AuthError> {
-        let id = file.identity()?;
+        self.remember_id(file.identity()?)
+    }
+    fn remember_id(&mut self, id: WindowsFileIdentity) -> Result<(), AuthError> {
+        if self.failed {
+            return Err(AuthError::Protection);
+        }
+        if !id.is_valid() {
+            self.failed = true;
+            return Err(AuthError::Protection);
+        }
         if !self.identities.contains(&id) {
             if self.identities.len() == MAX_IDENTITIES {
                 self.failed = true;
                 return Err(AuthError::Protection);
             }
-            self.identities.push(id);
+            self.identities.insert(id);
         }
         Ok(())
+    }
+    fn register(&mut self, path: &Path) -> Result<(), AuthError> {
+        if self.failed {
+            return Err(AuthError::Protection);
+        }
+        let path = registered_path(path)?;
+        if !self.paths.contains(&path) && self.paths.len() == 4096 {
+            self.failed = true;
+            return Err(AuthError::Protection);
+        }
+        self.paths.insert(path.clone());
+        let Some(parent) = path.parent() else {
+            return Err(AuthError::Protection);
+        };
+        let directory = match WindowsPinnedDirectory::open_existing(parent) {
+            Ok(directory) => directory,
+            Err(error) if missing(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        match directory.open_file(path.file_name().ok_or(AuthError::Protection)?) {
+            Ok(file) => self.remember_id(file.identity()),
+            Err(error) if missing(&error) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -144,7 +179,10 @@ impl Owner {
     }
 
     fn select(&self, store: Store, selected: &Path) -> Result<(), AuthError> {
-        let expected = self.path(store);
+        Self::same_path(&self.path(store), selected)
+    }
+
+    fn same_path(expected: &Path, selected: &Path) -> Result<(), AuthError> {
         // Paths are selectors only. All actual I/O is relative to the retained
         // root; aliases, extra components and alternate stores cannot redirect it.
         fn selector(path: &Path) -> Result<Vec<u16>, AuthError> {
@@ -154,7 +192,7 @@ impl Owner {
                 .map_err(|_| AuthError::Protection)?;
             Ok(OsStr::new(plain).encode_wide().collect())
         }
-        let a = selector(&expected)?;
+        let a = selector(expected)?;
         let b = selector(selected)?;
         if a.len() > 32_767
             || b.len() > 32_767
@@ -257,8 +295,16 @@ impl Owner {
             file.sync_all()?;
             drop(file);
             self.verify()?;
-            self.root
-                .replace(OsStr::new(&temporary), OsStr::new(store.name()))?;
+            let snapshot = self.root.open_mutable_file(OsStr::new(&temporary))?;
+            let version = snapshot.version()?;
+            if version.0 != staged {
+                return Err(AuthError::Protection);
+            }
+            self.root.replace_exact_version(
+                OsStr::new(&temporary),
+                OsStr::new(store.name()),
+                version,
+            )?;
             drop(target);
             self.root.sync_all()?;
             let published = self
@@ -351,15 +397,14 @@ pub fn initialize(verify_entry: fn() -> Result<(), AuthError>) -> Result<(), Aut
 }
 
 fn selected(store: Store, path: &Path) -> Result<&'static Owner, AuthError> {
-    let owner = CURRENT.get().ok_or(AuthError::Protection)?;
+    let owner = current_owner()?;
     owner.select(store, path)?;
     owner.verify()?;
     Ok(owner)
 }
 
 pub(crate) fn default_path(store: Store) -> Result<PathBuf, AuthError> {
-    let owner = CURRENT.get().ok_or(AuthError::Protection)?;
-    owner.verify()?;
+    let owner = current_owner()?;
     Ok(owner.path(store))
 }
 pub(crate) fn save<T: Serialize>(
@@ -385,6 +430,158 @@ pub(crate) fn delete(
     expected: Option<&WindowsCredentialVersion>,
 ) -> Result<bool, AuthError> {
     selected(Store::Credentials, path)?.delete(expected)
+}
+
+fn current_owner() -> Result<&'static Owner, AuthError> {
+    let owner = CURRENT.get().ok_or(AuthError::Protection)?;
+    owner.verify()?;
+    if owner
+        .state
+        .lock()
+        .map_err(|_| AuthError::Protection)?
+        .failed
+    {
+        return Err(AuthError::Protection);
+    }
+    Ok(owner)
+}
+
+pub(crate) fn trusted_home() -> Result<PathBuf, AuthError> {
+    Ok(current_owner()?
+        .root_path
+        .parent()
+        .ok_or(AuthError::Protection)?
+        .to_owned())
+}
+
+pub(crate) fn root(home: &Path) -> Result<&'static WindowsFamilyDirectory, AuthError> {
+    let owner = current_owner()?;
+    Owner::same_path(owner.root_path.parent().ok_or(AuthError::Protection)?, home)?;
+    Ok(&owner.root)
+}
+
+pub(crate) fn verify_current() -> Result<(), AuthError> {
+    current_owner().map(|_| ())
+}
+
+pub(crate) fn merge_native_identities(
+    ids: &std::collections::BTreeSet<WindowsFileIdentity>,
+) -> Result<(), AuthError> {
+    let owner = current_owner()?;
+    let mut state = owner.state.lock().map_err(|_| AuthError::Protection)?;
+    for id in ids {
+        state.remember_id(*id)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn registered_path(path: &Path) -> Result<PathBuf, AuthError> {
+    let text = path.to_str().ok_or(AuthError::Protection)?;
+    let plain = text.strip_prefix(r"\\?\").unwrap_or(text);
+    crate::protection::validate_windows_absolute_path(Path::new(plain))
+        .map_err(|_| AuthError::Protection)?;
+    if plain.len() > 16_384 {
+        return Err(AuthError::Protection);
+    }
+    Ok(PathBuf::from(format!(r"\\?\{plain}")))
+}
+pub(crate) fn paths_equal(left: &Path, right: &Path) -> Result<bool, AuthError> {
+    let left: Vec<u16> = registered_path(left)?.as_os_str().encode_wide().collect();
+    let right: Vec<u16> = registered_path(right)?.as_os_str().encode_wide().collect();
+    Ok(unsafe {
+        CompareStringOrdinal(
+            left.as_ptr(),
+            left.len() as i32,
+            right.as_ptr(),
+            right.len() as i32,
+            1,
+        )
+    } == CSTR_EQUAL)
+}
+
+fn protection_lock() -> Result<(&'static Owner, MutexGuard<'static, State>), AuthError> {
+    let owner = current_owner()?;
+    let state = owner.state.lock().map_err(|_| AuthError::Protection)?;
+    if state.failed {
+        return Err(AuthError::Protection);
+    }
+    Ok((owner, state))
+}
+pub(crate) fn protect_path(path: &Path) -> Result<(), AuthError> {
+    let (owner, mut state) = protection_lock()?;
+    state.register(path)?;
+    owner.verify()
+}
+
+pub struct WindowsStoreProtectionGuard {
+    owner: &'static Owner,
+    state: MutexGuard<'static, State>,
+}
+impl WindowsStoreProtectionGuard {
+    pub fn remember_file(&mut self, file: &std::fs::File) -> Result<(), AuthError> {
+        self.owner.verify()?;
+        self.state
+            .remember_id(WindowsFileIdentity::from_file(file)?)
+    }
+}
+pub(crate) fn protect_store(path: &Path) -> Result<WindowsStoreProtectionGuard, AuthError> {
+    let (owner, mut state) = protection_lock()?;
+    state.register(path)?;
+    state.register(&path.with_extension("json.tmp"))?;
+    owner.verify()?;
+    Ok(WindowsStoreProtectionGuard { owner, state })
+}
+
+pub(crate) fn with_snapshot<R>(
+    account_ids: &BTreeSet<WindowsFileIdentity>,
+    callback: impl FnOnce(&crate::protection::ProtectedPathsSnapshot) -> R,
+) -> Result<R, AuthError> {
+    let (owner, mut state) = protection_lock()?;
+    for id in account_ids {
+        state.remember_id(*id)?;
+    }
+    for path in [
+        owner.root_path.join("auth.json"),
+        owner.root_path.join("api_key.json"),
+        owner.root_path.join("decision_keys.json"),
+        owner.root_path.join("mcp").join("servers.json"),
+        owner.root_path.join("mcp").join("secrets.json"),
+        owner.root_path.join("mcp").join("catalog.json"),
+        owner.root_path.join("mcp").join("owner.lock"),
+    ] {
+        state.register(&path)?;
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(".tmp");
+        state.register(Path::new(&temporary))?;
+    }
+    let mut paths = state.paths.clone();
+    if paths.len() == 4096 {
+        state.failed = true;
+        return Err(AuthError::Protection);
+    }
+    paths.insert(registered_path(&owner.root_path.join("accounts"))?);
+    for path in &state.paths.clone() {
+        state.register(path)?;
+    }
+    let snapshot = crate::protection::ProtectedPathsSnapshot::windows(
+        paths,
+        state.identities.iter().copied().collect(),
+    );
+    owner.verify()?;
+    let value = callback(&snapshot);
+    owner.verify()?;
+    Ok(value)
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_home(home: &Path) -> Result<(), AuthError> {
+    if CURRENT.get().is_some() {
+        root(home)?;
+        return Ok(());
+    }
+    CURRENT
+        .set(Arc::new(Owner::open(home, || Ok(()))?))
+        .map_err(|_| AuthError::Protection)
 }
 
 #[cfg(test)]

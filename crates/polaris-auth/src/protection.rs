@@ -4,6 +4,7 @@
 //! external filesystem writers. Entries are never evicted during the process.
 
 use std::collections::BTreeSet;
+#[cfg(not(windows))]
 use std::fs::File;
 #[cfg(unix)]
 use std::fs::{Metadata, OpenOptions};
@@ -291,13 +292,23 @@ mod windows {
         Ok(handle)
     }
 
-    #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+    #[derive(
+        Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+    )]
+    #[serde(deny_unknown_fields)]
     pub struct WindowsFileIdentity {
         volume: u64,
         file_id: [u8; 16],
     }
 
     impl WindowsFileIdentity {
+        /// Metadata only; this does not authorize access through the handle.
+        pub fn from_file(file: &File) -> Result<Self, AuthError> {
+            identity(file.as_raw_handle(), false)
+        }
+        pub fn is_valid(self) -> bool {
+            self.volume != 0 && self.file_id != [0; 16]
+        }
         pub fn same_volume(self, other: Self) -> bool {
             self.volume == other.volume
         }
@@ -1474,6 +1485,23 @@ mod windows {
             deleting: bool,
             share_delete: bool,
         ) -> Result<WindowsPinnedFile, AuthError> {
+            self.pinned_file_shared(
+                name,
+                write,
+                create,
+                deleting,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | if share_delete { 4 } else { 0 },
+            )
+        }
+
+        fn pinned_file_shared(
+            &self,
+            name: &OsStr,
+            write: bool,
+            create: bool,
+            deleting: bool,
+            sharing: u32,
+        ) -> Result<WindowsPinnedFile, AuthError> {
             self.revalidate()?;
             let descriptor = if create {
                 Some(private_descriptor(&self.guard.root.user)?)
@@ -1491,7 +1519,7 @@ mod windows {
                     create,
                     access,
                     descriptor.as_ref().map_or(null_mut(), |value| value.0),
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | if share_delete { 4 } else { 0 },
+                    sharing,
                 )?,
             )?;
             file.private_guard = Some((
@@ -1741,13 +1769,61 @@ mod windows {
             file.revalidate()
         }
         pub fn replace(&self, source: &OsStr, target: &OsStr) -> Result<(), AuthError> {
+            self.replace_checked(source, target, None)
+        }
+
+        /// Publish only the exact decoded/confirmed version. A source lease
+        /// excluding writers and movers spans comparison and native rename.
+        pub fn replace_exact_version(
+            &self,
+            source: &OsStr,
+            target: &OsStr,
+            expected: (WindowsFileIdentity, u64, i64, i64),
+        ) -> Result<(), AuthError> {
+            self.replace_checked(source, target, Some(expected))
+        }
+
+        fn replace_checked(
+            &self,
+            source: &OsStr,
+            target: &OsStr,
+            expected: Option<(WindowsFileIdentity, u64, i64, i64)>,
+        ) -> Result<(), AuthError> {
             if source == target {
                 return Err(AuthError::Protection);
             }
-            let source_file = self.pinned_file(source, false, false, true, false)?;
+            let source_file = self.pinned_file_shared(
+                source,
+                false,
+                false,
+                true,
+                FILE_SHARE_READ
+                    | if expected.is_none() {
+                        FILE_SHARE_WRITE
+                    } else {
+                        0
+                    },
+            )?;
             if legacy_identity(source_file.handle.as_raw_handle())?.2 != 1 {
                 return Err(AuthError::Protection);
             }
+            if let Some(expected) = expected {
+                let held = self.family_file(source, source_file)?;
+                if held.version()? != expected {
+                    return Err(AuthError::RecoveryRequired);
+                }
+                // The clone carries the same nonmovable/nonwritable lease.
+                return self.replace_held(&held.pin.file, source, target);
+            }
+            self.replace_held(&source_file, source, target)
+        }
+
+        fn replace_held(
+            &self,
+            source_file: &WindowsPinnedFile,
+            source: &OsStr,
+            target: &OsStr,
+        ) -> Result<(), AuthError> {
             let target_file = match self.open_mutable_file(target) {
                 Ok(file) => Some(file),
                 Err(AuthError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1756,7 +1832,7 @@ mod windows {
             // Existing owner locks serialize cooperating publishers. Keep the
             // old target pinned through POSIX replacement, never close/reopen it.
             self.set_name(
-                &source_file,
+                source_file,
                 target,
                 65,
                 if target_file.is_some() { 3 } else { 0 },
@@ -2785,9 +2861,42 @@ pub struct ProtectedIdentity {
 pub struct ProtectedPathsSnapshot {
     paths: BTreeSet<PathBuf>,
     identities: BTreeSet<ProtectedIdentity>,
+    #[cfg(windows)]
+    windows_identities: BTreeSet<WindowsFileIdentity>,
 }
 
 impl ProtectedPathsSnapshot {
+    #[cfg(windows)]
+    pub(crate) fn windows(
+        paths: BTreeSet<PathBuf>,
+        identities: BTreeSet<WindowsFileIdentity>,
+    ) -> Self {
+        Self {
+            paths,
+            identities: BTreeSet::new(),
+            windows_identities: identities,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn windows_identities(&self) -> &BTreeSet<WindowsFileIdentity> {
+        &self.windows_identities
+    }
+
+    /// Windows consumers must use native IDs and ordinal name comparison,
+    /// rather than interpreting the Unix dev/inode projection as authority.
+    #[cfg(windows)]
+    pub fn windows_contains_path(&self, path: &Path) -> Result<bool, AuthError> {
+        let path = crate::windows_store::registered_path(path)?;
+        for ancestor in path.ancestors() {
+            for protected in &self.paths {
+                if crate::windows_store::paths_equal(protected, ancestor)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
     pub fn paths(&self) -> &BTreeSet<PathBuf> {
         &self.paths
     }
@@ -2955,7 +3064,7 @@ pub(crate) fn with_account_identities<R>(
 pub struct StoreProtectionGuard(MutexGuard<'static, Registry>);
 
 // Keep the public type usable in signatures, but its constructor private.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub struct StoreProtectionGuard {
     _private: (),
 }
@@ -2967,6 +3076,7 @@ pub fn protect_store(path: &Path) -> Result<StoreProtectionGuard, AuthError> {
     Ok(StoreProtectionGuard(guard))
 }
 
+#[cfg(not(windows))]
 impl StoreProtectionGuard {
     #[cfg(unix)]
     pub fn remember_file(&mut self, file: &File) -> Result<(), AuthError> {
@@ -2983,31 +3093,57 @@ impl StoreProtectionGuard {
 
 // A snapshot or guard must not authorize I/O until native path/identity
 // protection exists. Refuse before registry initialization or any callback.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn use_trusted_home(_home: &Path) -> Result<(), AuthError> {
     Err(AuthError::Protection)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn protect_path(_path: &Path) -> Result<(), AuthError> {
     Err(AuthError::Protection)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn trusted_home() -> Result<PathBuf, AuthError> {
     Err(AuthError::Protection)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn trusted_home() -> Result<PathBuf, AuthError> {
+    crate::windows_store::trusted_home()
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn with_protected_paths<R>(
     _callback: impl FnOnce(&ProtectedPathsSnapshot) -> R,
 ) -> Result<R, AuthError> {
     Err(AuthError::Protection)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn protect_store(_path: &Path) -> Result<StoreProtectionGuard, AuthError> {
     Err(AuthError::Protection)
+}
+
+#[cfg(windows)]
+pub use crate::windows_store::WindowsStoreProtectionGuard as StoreProtectionGuard;
+#[cfg(windows)]
+pub fn use_trusted_home(home: &Path) -> Result<(), AuthError> {
+    crate::windows_store::root(home).map(|_| ())
+}
+#[cfg(windows)]
+pub fn protect_path(path: &Path) -> Result<(), AuthError> {
+    crate::windows_store::protect_path(path)
+}
+#[cfg(windows)]
+pub fn protect_store(path: &Path) -> Result<StoreProtectionGuard, AuthError> {
+    crate::windows_store::protect_store(path)
+}
+#[cfg(windows)]
+pub fn with_protected_paths<R>(
+    callback: impl FnOnce(&ProtectedPathsSnapshot) -> R,
+) -> Result<R, AuthError> {
+    crate::accounts::directory::with_reader_protection(&trusted_home()?, callback)
 }
 
 #[cfg(unix)]
