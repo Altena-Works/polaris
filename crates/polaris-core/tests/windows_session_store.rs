@@ -135,20 +135,32 @@ fn scenario(mode: &str, phase: &str, fixture: &Path) {
                 );
             }
         }
-        "unsupported" => {
-            let result = PersistedSession::create_with_id(
+        "structured" => {
+            let session = PersistedSession::create_with_id(
                 &data,
                 &database,
                 "project",
                 ID,
                 HistoryMode::Structured10,
                 None,
+            )
+            .unwrap();
+            assert_eq!(
+                session.snapshot().unwrap().state.history_mode,
+                HistoryMode::Structured10
             );
             assert_eq!(
-                result.err().unwrap().kind(),
-                std::io::ErrorKind::Unsupported
+                polaris_memory::MemoryStore::open_host_read_only(&database)
+                    .unwrap()
+                    .structured_memory_schema_version()
+                    .unwrap(),
+                Some(polaris_memory::structured::STRUCTURED_MEMORY_SCHEMA_VERSION)
             );
-            assert!(fs::read_dir(&data).unwrap().next().is_none());
+            let reopened = PersistedSession::open(&data, &database, "project", ID).unwrap();
+            assert_eq!(
+                reopened.snapshot().unwrap().state,
+                session.snapshot().unwrap().state
+            );
         }
         "foreign_database" => {
             fs::write(&database, b"retained foreign database").unwrap();
@@ -313,8 +325,8 @@ native_case!(
     "restart"
 );
 native_case!(
-    windows_m3_session_production_unsupported_before_schema,
-    "unsupported"
+    windows_m3_session_production_structured_schema_roundtrip,
+    "structured"
 );
 native_case!(
     windows_m3_session_production_preserves_foreign_database,

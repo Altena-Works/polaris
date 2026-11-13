@@ -286,15 +286,28 @@ fn windows_session_native_unsupported_and_duplicate_refuse_before_schema() {
     let root = native_root("unsupported");
     let database = root.join("memory.sqlite3");
     let workflow = SessionWorkflow::new(WorkflowConfig::default());
-    for (mode, workflow) in [
-        (HistoryMode::Structured10, None),
-        (HistoryMode::Legacy, Some(&workflow)),
-    ] {
+    let mut graph = workflow.artifact_graph().clone();
+    graph.revision = 1;
+    let workflow = SessionWorkflow::restore_with_artifacts(
+        workflow.config.clone(),
+        workflow.gates.clone(),
+        workflow.state(),
+        graph,
+    )
+    .unwrap();
+    for mode in [HistoryMode::Structured10, HistoryMode::Legacy] {
         assert_eq!(
-            PersistedSession::create_with_id(&root, &database, "project", ID, mode, workflow,)
-                .err()
-                .unwrap()
-                .kind(),
+            PersistedSession::create_with_id(
+                &root,
+                &database,
+                "project",
+                ID,
+                mode,
+                Some(&workflow),
+            )
+            .err()
+            .unwrap()
+            .kind(),
             io::ErrorKind::Unsupported
         );
         assert!(!database.exists());
@@ -325,14 +338,7 @@ fn windows_session_native_unsupported_and_duplicate_refuse_before_schema() {
             .kind(),
         io::ErrorKind::Unsupported
     );
-    assert_eq!(
-        saved
-            .prepare_workflow(WorkflowConfig::default())
-            .err()
-            .unwrap()
-            .kind(),
-        io::ErrorKind::Unsupported
-    );
+    assert!(saved.prepare_workflow(WorkflowConfig::default()).unwrap().1);
     assert_eq!(
         PersistedSession::import(
             &root,
@@ -350,6 +356,7 @@ fn windows_session_native_unsupported_and_duplicate_refuse_before_schema() {
     let mut candidate = saved.store.lock().unwrap().snapshot().unwrap().state;
     let hash = crate::conversation_state::content_hash(&serde_json::to_vec(&candidate).unwrap());
     candidate.history_mode = HistoryMode::Structured10;
+    candidate.workflow_artifacts.revision = 1;
     assert_eq!(
         saved
             .publish_session_change(0, &hash, candidate)

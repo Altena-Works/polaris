@@ -2365,7 +2365,7 @@ fn private_directory(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn private_directory(_path: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -2426,10 +2426,7 @@ fn windows_error(error: polaris_auth::AuthError) -> io::Error {
 #[cfg(windows)]
 pub(crate) fn windows_state_admission(state: &ConversationStateV2) -> io::Result<()> {
     // Workflow metadata is supported; artifact and verification owners are not.
-    if state.history_mode == HistoryMode::Structured10
-        || state.structured_coverage.is_some()
-        || !state.visible_structured_publication_ids.is_empty()
-        || state.workflow_artifacts != WorkflowArtifactGraphV1::default()
+    if state.workflow_artifacts != WorkflowArtifactGraphV1::default()
         || state.verification_checkpoint.is_some()
         || state.workflow.active_change_contract.is_some()
         || state.workflow.active_feature.is_some()
@@ -2609,9 +2606,16 @@ impl WindowsConversationStore {
     }
     fn atomic_write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         self.admit_supported()?;
+        Self::atomic_write_at(&self.directory, std::ffi::OsStr::new(name), bytes)?;
+        self.verify()
+    }
+    fn atomic_write_at(
+        directory: &polaris_auth::protection::WindowsFamilyDirectory,
+        name: &std::ffi::OsStr,
+        bytes: &[u8],
+    ) -> io::Result<()> {
         let temporary = Self::temporary();
-        let mut file = self
-            .directory
+        let mut file = directory
             .open_file(&temporary, true, true)
             .map_err(windows_error)?;
         file.write_all(bytes)?;
@@ -2619,11 +2623,9 @@ impl WindowsConversationStore {
         file.sync_all()?;
         drop(file);
         fail_point("atomic_rename")?;
-        self.directory
-            .replace(&temporary, std::ffi::OsStr::new(name))
-            .map_err(windows_error)?;
+        directory.replace(&temporary, name).map_err(windows_error)?;
         fail_point("atomic_directory_sync")?;
-        self.directory.sync_all().map_err(windows_error)
+        directory.sync_all().map_err(windows_error)
     }
     fn save_snapshot(&self, name: &std::ffi::OsStr, body: &[u8]) -> io::Result<()> {
         self.admit_supported()?;

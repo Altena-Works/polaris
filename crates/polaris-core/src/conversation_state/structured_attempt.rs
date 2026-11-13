@@ -7,7 +7,11 @@ use crate::conversation_memory::structured::{
     structured_summary_intent, validate_saved_response,
 };
 use polaris_memory::structured::StructuredDelta;
+#[cfg(not(windows))]
 use std::io::Read;
+
+#[cfg(windows)]
+mod windows;
 
 const RECEIPT_VERSION: u32 = 1;
 const MAX_RECEIPT_BYTES: u64 = 1024 * 1024;
@@ -89,6 +93,7 @@ impl ConversationStore {
         }
         Ok(Some(receipt))
     }
+    #[cfg(not(windows))]
     fn attempt_directory(&self, epoch: u64, create: bool) -> io::Result<Option<PathBuf>> {
         let mut parent = self.directory.clone();
         reject_symlink(&parent)?;
@@ -109,6 +114,7 @@ impl ConversationStore {
         Ok(Some(parent))
     }
 
+    #[cfg(not(windows))]
     pub(crate) fn read_structured_attempt(
         &self,
         epoch: u64,
@@ -204,6 +210,7 @@ impl LockedConversation<'_> {
         expected.validate_complete_turn(turn)
     }
 
+    #[cfg(not(windows))]
     fn write_structured_attempt(&self, receipt: &StructuredAttemptReceipt) -> io::Result<()> {
         let bytes = serde_json::to_vec(receipt)?;
         if bytes.len() as u64 > MAX_RECEIPT_BYTES {

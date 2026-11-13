@@ -35,11 +35,6 @@ fn windows_private_store_conversation_missing_root_is_not_created() {
         io::ErrorKind::Unsupported
     );
     assert!(!absent.exists());
-    assert_eq!(
-        private_directory(&absent).unwrap_err().kind(),
-        io::ErrorKind::Unsupported
-    );
-    assert!(!absent.exists());
     assert_eq!(names(root.path()), before);
 }
 
@@ -425,6 +420,7 @@ fn windows_conversation_native_unsupported_states_and_sidecars_preserve_bytes() 
     let root = native_root("unsupported");
     let mut structured = state();
     structured.history_mode = HistoryMode::Structured10;
+    structured.workflow_artifacts.revision = 1;
     assert_eq!(
         ConversationStore::create(&root, structured)
             .unwrap_err()

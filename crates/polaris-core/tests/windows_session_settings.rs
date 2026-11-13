@@ -353,23 +353,17 @@ fn scenario(mode: &str, phase: &str, fixture: &Path) {
                 mode: HistoryMode::Strict10,
             },
         );
-        let preview = SessionSettingsOwnerV1::preview(
+        apply(
+            &owner,
             &session,
             &initial,
             SessionSettingsCommandV1::History {
                 mode: HistoryMode::Structured10,
             },
-        )
-        .unwrap();
-        let before = tree(fixture);
-        assert!(
-            matches!(owner.prepare(&session, ManagementOperationIdV1::random().unwrap(), &preview),
-            Err(SessionSettingsError::Session(error)) if error.kind() == std::io::ErrorKind::Unsupported)
         );
-        assert_eq!(tree(fixture), before);
         assert_eq!(
             session.snapshot().unwrap().state.history_mode,
-            HistoryMode::Strict10
+            HistoryMode::Structured10
         );
         session
             .append(Message::user("actual source history"), true, None)
