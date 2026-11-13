@@ -315,7 +315,7 @@ impl Backend {
     fn store(&self) -> io::Result<MemoryStore> {
         validate_paths(&self.state)?;
         let store =
-            MemoryStore::open(self.state.join("memory.sqlite3")).map_err(io::Error::other)?;
+            MemoryStore::open_host(self.state.join("memory.sqlite3")).map_err(io::Error::other)?;
         for session in self.sessions() {
             if store
                 .is_session_forgotten(&self.project, session)

@@ -2621,6 +2621,21 @@ mod windows {
             offset: u64,
             length: usize,
         ) -> Result<WindowsSqliteMapping, AuthError> {
+            self.map_shared_mode(offset, length, true)
+        }
+        pub fn map_read_only(
+            &self,
+            offset: u64,
+            length: usize,
+        ) -> Result<WindowsSqliteMapping, AuthError> {
+            self.map_shared_mode(offset, length, false)
+        }
+        fn map_shared_mode(
+            &self,
+            offset: u64,
+            length: usize,
+            writable: bool,
+        ) -> Result<WindowsSqliteMapping, AuthError> {
             self.revalidate()?;
             let end = offset
                 .checked_add(length as u64)
@@ -2644,7 +2659,7 @@ mod windows {
                 sqlite_create_mapping(
                     self.pin.file.handle.as_raw_handle(),
                     null(),
-                    4,
+                    if writable { 4 } else { 2 }, // PAGE_READWRITE / PAGE_READONLY
                     0,
                     0,
                     null(),
@@ -2657,7 +2672,7 @@ mod windows {
             let base = unsafe {
                 sqlite_map_view(
                     mapping.as_raw_handle(),
-                    2,
+                    if writable { 2 } else { 4 }, // FILE_MAP_WRITE / FILE_MAP_READ
                     (aligned >> 32) as u32,
                     aligned as u32,
                     size,

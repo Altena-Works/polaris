@@ -138,7 +138,7 @@ impl MemoryChangeOwnerV1<'_> {
         named_identity(&directory, name.to_bytes(), &meta).map_err(|e| e.to_string())?;
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|e| e.to_string())?;
-        let store = MemoryStore::open(&path).map_err(|e| e.to_string())?;
+        let store = MemoryStore::open_host(&path).map_err(|e| e.to_string())?;
         self.bind(&store)?;
         named_identity(&directory, name.to_bytes(), &meta).map_err(|e| e.to_string())?;
         Ok(store)

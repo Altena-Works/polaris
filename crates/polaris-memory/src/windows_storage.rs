@@ -26,6 +26,7 @@ const SHARED_BYTES: u64 = 510;
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 struct Context {
+    read_only: bool,
     root: WindowsPrivateRoot,
     parent: PathBuf,
     database: String,
@@ -65,6 +66,12 @@ fn guarded(f: impl FnOnce() -> std::result::Result<(), c_int>) -> c_int {
 
 impl Storage {
     pub(crate) fn new(path: &Path, create: bool) -> crate::Result<Self> {
+        Self::new_mode(path, create, false)
+    }
+    pub(crate) fn new_read_only(path: &Path) -> crate::Result<Self> {
+        Self::new_mode(path, false, true)
+    }
+    fn new_mode(path: &Path, create: bool, read_only: bool) -> crate::Result<Self> {
         let text = path
             .as_os_str()
             .to_str()
@@ -92,13 +99,14 @@ impl Storage {
             }
         }
         let primary = root
-            .open_sqlite_file(OsStr::new(name), true, create, false)
+            .open_sqlite_file(OsStr::new(name), !read_only, create, false)
             .map_err(protection)?;
         let auxiliary = unsafe { sql::sqlite3_vfs_find(c"win32".as_ptr()) };
         if auxiliary.is_null() {
             return Err(crate::Error::InvalidInput("SQLite Windows VFS missing"));
         }
         let context = Arc::new(Context {
+            read_only,
             root,
             parent: parent.to_owned(),
             database: name.to_owned(),
@@ -235,6 +243,9 @@ impl Context {
         Ok(leaf.to_owned())
     }
     fn remove(&self, name: &str, expected: WindowsFileIdentity) -> std::result::Result<(), c_int> {
+        if self.read_only {
+            return Err(sql::SQLITE_READONLY);
+        }
         self.verify()?;
         self.root
             .delete_sqlite_sidecar(OsStr::new(name), expected)
@@ -334,8 +345,11 @@ unsafe extern "C" fn open(
         } else {
             context.component(name)?
         };
-        let writable = flags & sql::SQLITE_OPEN_READWRITE != 0;
-        let creating = flags & sql::SQLITE_OPEN_CREATE != 0;
+        if context.read_only && flags & sql::SQLITE_OPEN_DELETEONCLOSE != 0 {
+            return Err(sql::SQLITE_READONLY);
+        }
+        let writable = flags & sql::SQLITE_OPEN_READWRITE != 0 && !context.read_only;
+        let creating = flags & sql::SQLITE_OPEN_CREATE != 0 && !context.read_only;
         let exclusive = name.is_null() || flags & sql::SQLITE_OPEN_EXCLUSIVE != 0;
         let observed = match context
             .root
@@ -402,11 +416,17 @@ unsafe extern "C" fn open(
             exclusive: None,
             shm: None,
         });
+        let read_only = value.context.read_only;
         unsafe {
             (*file.cast::<NativeFile>()).state = Box::into_raw(value);
             (*file).pMethods = &METHODS;
             if !output.is_null() {
-                *output = flags;
+                *output = if read_only {
+                    (flags & !(sql::SQLITE_OPEN_READWRITE | sql::SQLITE_OPEN_CREATE))
+                        | sql::SQLITE_OPEN_READONLY
+                } else {
+                    flags
+                };
             }
         }
         Ok(())
@@ -489,6 +509,9 @@ unsafe extern "C" fn write(
         let bytes = unsafe { std::slice::from_raw_parts(input.cast::<u8>(), length as usize) };
         let value = unsafe { state(file) };
         value.verify()?;
+        if value.context.read_only {
+            return Err(sql::SQLITE_READONLY);
+        }
         value
             .file
             .write_at(offset as u64, bytes)
@@ -502,6 +525,9 @@ unsafe extern "C" fn truncate(file: *mut sql::sqlite3_file, size: i64) -> c_int 
         }
         let value = unsafe { state(file) };
         value.verify()?;
+        if value.context.read_only {
+            return Err(sql::SQLITE_READONLY);
+        }
         value
             .file
             .truncate(size as u64)
@@ -512,6 +538,9 @@ unsafe extern "C" fn sync(file: *mut sql::sqlite3_file, _: c_int) -> c_int {
     guarded(|| {
         let value = unsafe { state(file) };
         value.verify()?;
+        if value.context.read_only {
+            return Ok(());
+        }
         value.file.flush().map_err(|_| sql::SQLITE_IOERR_FSYNC)
     })
 }
@@ -670,10 +699,25 @@ fn initialize_shm(value: &mut FileState) -> std::result::Result<(), c_int> {
     let file = value
         .context
         .root
-        .open_sqlite_file(OsStr::new(&name), true, true, false)
-        .map_err(|_| sql::SQLITE_IOERR_SHMOPEN)?;
+        .open_sqlite_file(
+            OsStr::new(&name),
+            !value.context.read_only,
+            !value.context.read_only,
+            false,
+        )
+        .map_err(|_| {
+            if value.context.read_only {
+                sql::SQLITE_READONLY_CANTINIT
+            } else {
+                sql::SQLITE_IOERR_SHMOPEN
+            }
+        })?;
     let deadman = match file.try_lock_range(128, 1, true) {
         Ok(exclusive) => {
+            if value.context.read_only {
+                exclusive.release().map_err(|_| sql::SQLITE_IOERR_SHMLOCK)?;
+                return Err(sql::SQLITE_READONLY_CANTINIT);
+            }
             file.truncate(0).map_err(|_| sql::SQLITE_IOERR_SHMSIZE)?;
             let shared = file
                 .try_lock_range(128, 1, false)
@@ -727,8 +771,14 @@ unsafe extern "C" fn shm_map(
             .map_err(|_| sql::SQLITE_IOERR_SHMSIZE)?
             < end
         {
+            if value.context.read_only {
+                return Err(sql::SQLITE_READONLY_CANTINIT);
+            }
             if extend == 0 {
                 return Ok(());
+            }
+            if value.context.read_only {
+                return Err(sql::SQLITE_READONLY);
             }
             shm.file
                 .ensure_len(end)
@@ -736,15 +786,22 @@ unsafe extern "C" fn shm_map(
         }
         if let std::collections::btree_map::Entry::Vacant(entry) = shm.mappings.entry(region) {
             entry.insert(
-                shm.file
-                    .map_shared(offset, bytes as usize)
-                    .map_err(|_| sql::SQLITE_IOERR_SHMMAP)?,
+                (if value.context.read_only {
+                    shm.file.map_read_only(offset, bytes as usize)
+                } else {
+                    shm.file.map_shared(offset, bytes as usize)
+                })
+                .map_err(|_| sql::SQLITE_IOERR_SHMMAP)?,
             );
         }
         let mapping = shm.mappings.get(&region).ok_or(sql::SQLITE_IOERR_SHMMAP)?;
         mapping.revalidate().map_err(|_| sql::SQLITE_IOERR_SHMMAP)?;
         unsafe { *output = mapping.as_mut_ptr() };
-        Ok(())
+        if value.context.read_only {
+            Err(sql::SQLITE_READONLY)
+        } else {
+            Ok(())
+        }
     })
 }
 unsafe extern "C" fn shm_lock(
@@ -821,6 +878,7 @@ unsafe extern "C" fn shm_barrier(file: *mut sql::sqlite3_file) {
     }
 }
 fn clear_shm(value: &mut FileState, delete: bool) -> std::result::Result<(), c_int> {
+    let delete = delete && !value.context.read_only;
     if let Some(mut shm) = value.shm.take() {
         for mapping in shm.mappings.values_mut() {
             mapping.unmap().map_err(|_| sql::SQLITE_IOERR_SHMMAP)?;
@@ -914,13 +972,16 @@ unsafe extern "C" fn delete(vfs: *mut sql::sqlite3_vfs, name: *const c_char, _: 
 unsafe extern "C" fn access(
     vfs: *mut sql::sqlite3_vfs,
     name: *const c_char,
-    _: c_int,
+    flags: c_int,
     output: *mut c_int,
 ) -> c_int {
     unsafe { *output = 0 };
     guarded(|| {
         let context = unsafe { context(vfs) };
         let leaf = context.component(name)?;
+        if context.read_only && flags == sql::SQLITE_ACCESS_READWRITE {
+            return Ok(());
+        }
         match context
             .root
             .open_sqlite_file(OsStr::new(&leaf), false, false, false)

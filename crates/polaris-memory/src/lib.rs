@@ -144,6 +144,39 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
+    /// Host file storage. Windows always uses the qualified native VFS.
+    pub fn open_host(path: impl AsRef<Path>) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            Self::open_windows_protected(path, true)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::open(path)
+        }
+    }
+    /// Existing host index without creation or schema repair.
+    pub fn open_host_existing(path: impl AsRef<Path>) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            Self::open_windows_protected(path, false)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::open_existing(path)
+        }
+    }
+    /// Read-only host index, including a read-only native Windows capability.
+    pub fn open_host_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            Self::open_windows_read_only(path)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::open_read_only(path)
+        }
+    }
     /// Opens or creates a database. The caller must create its parent directory.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         #[cfg(unix)]
@@ -278,6 +311,24 @@ impl MemoryStore {
             connection.busy_timeout(Duration::from_secs(5))?;
             connection.execute_batch("PRAGMA foreign_keys = ON;")?;
         }
+        Ok(Self {
+            connection,
+            _windows_storage: Some(storage),
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn open_windows_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let storage = windows_storage::Storage::new_read_only(path.as_ref())?;
+        let connection = Connection::open_with_flags_and_vfs(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            storage.name(),
+        )?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        // Sorting must not spill into filesystem temporary files in this mode.
+        connection.execute_batch("PRAGMA temp_store = MEMORY;")?;
+        storage.attach_authorizer(&connection)?;
         Ok(Self {
             connection,
             _windows_storage: Some(storage),

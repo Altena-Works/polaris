@@ -57,6 +57,257 @@ fn names(path: &Path) -> Vec<std::ffi::OsString> {
     names
 }
 
+fn disk_bytes(directory: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
+    fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), fs::read(entry.path()).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn windows_sqlite_host_read_only_refuses_writes_without_changing_files() {
+    let (path, _root) = fixture("host-read-only");
+    let mut writer = MemoryStore::open_host(&path).unwrap();
+    writer.upsert(&record("before"), None).unwrap();
+    drop(writer);
+    let before = disk_bytes(path.parent().unwrap());
+    let mut reader = MemoryStore::open_host_read_only(&path).unwrap();
+    assert!(
+        reader
+            .get("fixture-project", "fixture-session", "before")
+            .unwrap()
+            .is_some()
+    );
+    assert!(reader.upsert(&record("not-written"), None).is_err());
+    assert!(
+        reader
+            .connection
+            .execute_batch("CREATE TABLE forbidden (value TEXT)")
+            .is_err()
+    );
+    assert!(reader._windows_storage.is_some());
+    drop(reader);
+    assert_eq!(disk_bytes(path.parent().unwrap()), before);
+}
+
+#[test]
+fn windows_sqlite_host_read_only_never_creates_or_repairs_schema() {
+    let (path, _root) = fixture("read-only-schema");
+    assert!(MemoryStore::open_host_read_only(&path).is_err());
+    assert!(MemoryStore::open_host_existing(&path).is_err());
+    assert!(names(path.parent().unwrap()).is_empty());
+    let storage = Storage::new(&path, true).unwrap();
+    let connection = rusqlite::Connection::open_with_flags_and_vfs(
+        &path,
+        rusqlite::OpenFlags::default(),
+        storage.name(),
+    )
+    .unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE sentinel (value TEXT); INSERT INTO sentinel VALUES ('retained')",
+        )
+        .unwrap();
+    drop(connection);
+    drop(storage);
+    let before = disk_bytes(path.parent().unwrap());
+    let reader = MemoryStore::open_host_read_only(&path).unwrap();
+    let value: String = reader
+        .connection
+        .query_row("SELECT value FROM sentinel", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(value, "retained");
+    assert!(
+        reader
+            .get("fixture-project", "fixture-session", "missing")
+            .is_err()
+    );
+    drop(reader);
+    assert_eq!(disk_bytes(path.parent().unwrap()), before);
+}
+
+#[test]
+fn windows_sqlite_host_constructors_never_fall_back_to_a_loose_root() {
+    let (path, _root) = fixture("host-no-fallback");
+    let loose = path
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("loose.sqlite");
+    let raw = MemoryStore::open(&loose).unwrap();
+    drop(raw);
+    let before = fs::read(&loose).unwrap();
+    assert!(MemoryStore::open_host(&loose).is_err());
+    assert!(MemoryStore::open_host_existing(&loose).is_err());
+    assert!(MemoryStore::open_host_read_only(&loose).is_err());
+    assert_eq!(fs::read(loose).unwrap(), before);
+}
+
+#[test]
+fn windows_sqlite_host_read_only_wal_snapshot_and_no_shm_writes() {
+    let (path, _root) = fixture("read-only-wal");
+    let mut writer = MemoryStore::open_host(&path).unwrap();
+    let mode: String = writer
+        .connection
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    writer.upsert(&record("before"), None).unwrap();
+    let before = disk_bytes(path.parent().unwrap());
+    let reader = MemoryStore::open_host_read_only(&path).unwrap();
+    reader.connection.execute_batch("BEGIN").unwrap();
+    assert!(
+        reader
+            .get("fixture-project", "fixture-session", "before")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(disk_bytes(path.parent().unwrap()), before);
+    writer.upsert(&record("after"), None).unwrap();
+    assert!(
+        reader
+            .get("fixture-project", "fixture-session", "after")
+            .unwrap()
+            .is_none()
+    );
+    reader.connection.execute_batch("COMMIT").unwrap();
+    assert!(
+        reader
+            .get("fixture-project", "fixture-session", "after")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        reader
+            .connection
+            .execute_batch("DELETE FROM memory_records")
+            .is_err()
+    );
+    drop(reader);
+    writer.upsert(&record("still-writable"), None).unwrap();
+}
+
+#[test]
+fn windows_sqlite_read_only_vfs_rejects_write_truncate_create_and_delete() {
+    let (path, root) = fixture("read-only-callbacks");
+    drop(MemoryStore::open_host(&path).unwrap());
+    let before = disk_bytes(path.parent().unwrap());
+    let mut storage = Storage::new_read_only(&path).unwrap();
+    let name = CString::new(path.to_str().unwrap()).unwrap();
+    let mut native: NativeFile = unsafe { std::mem::zeroed() };
+    let mut flags = 0;
+    assert_eq!(
+        unsafe {
+            open(
+                &mut *storage.vfs,
+                name.as_ptr(),
+                &mut native.base,
+                sql::SQLITE_OPEN_MAIN_DB | sql::SQLITE_OPEN_READWRITE | sql::SQLITE_OPEN_CREATE,
+                &mut flags,
+            )
+        },
+        sql::SQLITE_OK
+    );
+    assert_ne!(flags & sql::SQLITE_OPEN_READONLY, 0);
+    assert_eq!(
+        flags & (sql::SQLITE_OPEN_READWRITE | sql::SQLITE_OPEN_CREATE),
+        0
+    );
+    assert_eq!(
+        unsafe { write(&mut native.base, [1u8].as_ptr().cast(), 1, 0) },
+        sql::SQLITE_READONLY
+    );
+    assert_eq!(
+        unsafe { truncate(&mut native.base, 0) },
+        sql::SQLITE_READONLY
+    );
+    assert_eq!(unsafe { close(&mut native.base) }, sql::SQLITE_OK);
+    let journal_name = format!("{}-journal", storage._context.database);
+    let file = root
+        .open_sqlite_file(OsStr::new(&journal_name), true, true, false)
+        .unwrap();
+    let identity = file.identity();
+    drop(file);
+    assert_eq!(
+        storage._context.remove(&journal_name, identity),
+        Err(sql::SQLITE_READONLY)
+    );
+    let journal = CString::new(format!("{}-journal", path.display())).unwrap();
+    let mut other: NativeFile = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe {
+            open(
+                &mut *storage.vfs,
+                journal.as_ptr(),
+                &mut other.base,
+                sql::SQLITE_OPEN_READWRITE
+                    | sql::SQLITE_OPEN_CREATE
+                    | sql::SQLITE_OPEN_MAIN_JOURNAL,
+                &mut flags,
+            )
+        },
+        sql::SQLITE_OK
+    );
+    assert_eq!(unsafe { close(&mut other.base) }, sql::SQLITE_OK);
+    let wal_path = path.with_file_name(format!("{}-wal", storage._context.database));
+    let wal = CString::new(wal_path.to_str().unwrap()).unwrap();
+    let mut missing: NativeFile = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe {
+            open(
+                &mut *storage.vfs,
+                wal.as_ptr(),
+                &mut missing.base,
+                sql::SQLITE_OPEN_READWRITE | sql::SQLITE_OPEN_CREATE | sql::SQLITE_OPEN_WAL,
+                &mut flags,
+            )
+        },
+        sql::SQLITE_CANTOPEN
+    );
+    assert!(!wal_path.exists());
+    assert!(missing.base.pMethods.is_null());
+    for (name, bytes) in before {
+        assert_eq!(fs::read(path.parent().unwrap().join(name)).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn windows_sqlite_read_only_never_initializes_or_truncates_stale_shm() {
+    let (path, root) = fixture("read-only-stale-shm");
+    drop(MemoryStore::open_host(&path).unwrap());
+    let name = format!("{}-shm", path.file_name().unwrap().to_str().unwrap());
+    let shm = root
+        .open_sqlite_file(OsStr::new(&name), true, true, false)
+        .unwrap();
+    shm.ensure_len(32768).unwrap();
+    drop(shm);
+    let before = disk_bytes(path.parent().unwrap());
+    let storage = Storage::new_read_only(&path).unwrap();
+    let mut value = FileState {
+        file: root
+            .open_sqlite_file(path.file_name().unwrap(), false, false, false)
+            .unwrap(),
+        context: storage._context.as_ref().clone(),
+        name: path.file_name().unwrap().to_str().unwrap().into(),
+        delete_on_close: false,
+        level: sql::SQLITE_LOCK_NONE,
+        shared: None,
+        reserved: None,
+        pending: None,
+        exclusive: None,
+        shm: None,
+    };
+    assert_eq!(
+        initialize_shm(&mut value),
+        Err(sql::SQLITE_READONLY_CANTINIT)
+    );
+    assert_eq!(disk_bytes(path.parent().unwrap()), before);
+}
+
 #[test]
 fn windows_sqlite_protected_create_marker_reopen_and_default_vfs() {
     let (path, root) = fixture("create");

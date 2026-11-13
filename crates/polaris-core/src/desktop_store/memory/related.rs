@@ -35,7 +35,7 @@ impl Writer {
         self.check_memory_snapshot(target, expected)?;
         let view = expected.view()?;
         let query = expected.related_query()?;
-        let db = MemoryStore::open_read_only(database).map_err(std::io::Error::other)?;
+        let db = MemoryStore::open_host_read_only(database).map_err(std::io::Error::other)?;
         db.preflight_related_summary_scan(&view, query)
             .map_err(std::io::Error::other)?;
         self.check_memory_snapshot(target, expected)
@@ -51,7 +51,7 @@ impl Writer {
         self.check_memory_snapshot(target, expected)?;
         let current = self.memory_snapshot(target)?;
         let parts = embedded.checked_parts(current.related_query()?)?;
-        let db = MemoryStore::open_read_only(database).map_err(std::io::Error::other)?;
+        let db = MemoryStore::open_host_read_only(database).map_err(std::io::Error::other)?;
         frozen::with_receipts(self, target, expected, &db, |owners| {
             let context = self.prepare_structured_memory_from_receipts(expected, &db, owners)?;
             use polaris_desktop_protocol::snapshot::MemoryRetrievalStatus;
@@ -98,7 +98,7 @@ impl Writer {
         self.check_memory_snapshot(target, expected)?;
         expected.structured_view()?;
         expected.related_query()?;
-        let db = MemoryStore::open(database).map_err(std::io::Error::other)?;
+        let db = MemoryStore::open_host(database).map_err(std::io::Error::other)?;
         frozen::with_receipts(self, target, expected, &db, |owners| {
             let mut context =
                 self.prepare_structured_memory_from_receipts(expected, &db, owners)?;
@@ -128,7 +128,7 @@ impl Writer {
         database: &Path,
         embeddings: Option<&[QueryEmbedding]>,
     ) -> StoreResult<RelatedSummaryCandidates> {
-        let db = MemoryStore::open_read_only(database).map_err(std::io::Error::other)?;
+        let db = MemoryStore::open_host_read_only(database).map_err(std::io::Error::other)?;
         frozen::with_receipts(self, target, expected, &db, |owners| {
             self.related_memory_candidates_from_receipts(expected, &db, owners, embeddings)
         })

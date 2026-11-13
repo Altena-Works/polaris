@@ -181,7 +181,7 @@ impl StrictHistory {
                 "conversation changed while strict10 query embedding ran",
             ));
         }
-        let mut final_memory = MemoryStore::open(database).map_err(io::Error::other)?;
+        let mut final_memory = MemoryStore::open_host(database).map_err(io::Error::other)?;
         final_memory
             .with_conversation_marker(&view, || Ok(()))
             .map_err(io::Error::other)?;
@@ -261,7 +261,7 @@ impl StrictHistory {
         };
         let suffix = &snapshot.raw_hash[..16];
         let id = format!("strict10-{turn}-{suffix}");
-        let reusable = MemoryStore::open(database)
+        let reusable = MemoryStore::open_host(database)
             .map_err(io::Error::other)?
             .pending_summary(&scope, &id)
             .map_err(io::Error::other)?;
@@ -337,7 +337,7 @@ impl StrictHistory {
         }
         let metadata = self.embedder.metadata().clone();
         let mut hits = BTreeMap::<(String, String, i64, i64, i64), ConversationHit>::new();
-        let memory = MemoryStore::open(database).map_err(io::Error::other)?;
+        let memory = MemoryStore::open_host(database).map_err(io::Error::other)?;
         for values in vectors {
             validate_vector(&values, &metadata)?;
             let found = memory
@@ -414,7 +414,7 @@ impl StrictHistory {
     ) -> io::Result<super::structured::ValidatedStructuredResponse> {
         let mut input = super::structured::summary_input(snapshot, turn, intent)?;
         input.related_entities = {
-            let memory = MemoryStore::open(database).map_err(io::Error::other)?;
+            let memory = MemoryStore::open_host(database).map_err(io::Error::other)?;
             memory
                 .structured_entity_hints(
                     view,
@@ -438,7 +438,7 @@ impl StrictHistory {
                 structured_sources: Some(input),
             })
             .await?;
-        let memory = MemoryStore::open(database).map_err(io::Error::other)?;
+        let memory = MemoryStore::open_host(database).map_err(io::Error::other)?;
         super::structured::validate_response_with_resolver(
             snapshot,
             turn,
@@ -644,7 +644,7 @@ pub fn resolve_conversation_uri(
     let (source_id, requested, offset) = parse_uri(uri)?;
     let lock = store.lock()?;
     let current = lock.snapshot()?;
-    let memory = MemoryStore::open(database).map_err(io::Error::other)?;
+    let memory = MemoryStore::open_host(database).map_err(io::Error::other)?;
     let read = || {
         resolve_legacy_source_from_snapshot(store, &current, &memory, &source_id, requested, offset)
     };

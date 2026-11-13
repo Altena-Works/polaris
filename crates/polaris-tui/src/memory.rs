@@ -94,7 +94,7 @@ pub fn configure_memory(
     let state_dir = state_dir.to_path_buf();
     session.before_compact = Some(Arc::new(move |messages| {
         let _lock = lock_memory(&state_dir)?;
-        let mut store = MemoryStore::open(&database).map_err(io::Error::other)?;
+        let mut store = MemoryStore::open_host(&database).map_err(io::Error::other)?;
         if store
             .is_session_forgotten(&project_id, &session_id)
             .map_err(io::Error::other)?

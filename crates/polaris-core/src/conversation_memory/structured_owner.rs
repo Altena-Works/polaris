@@ -108,7 +108,7 @@ fn structured_summary_work(
             .ok_or_else(|| io::Error::other("Storage generation limit reached"))?,
     )?;
     let structured_view = structured::sources::publication_view(&expected.state)?;
-    let mut memory = MemoryStore::open(database).map_err(io::Error::other)?;
+    let mut memory = MemoryStore::open_host(database).map_err(io::Error::other)?;
     memory
         .enable_structured_memory()
         .map_err(io::Error::other)?;
@@ -117,7 +117,7 @@ fn structured_summary_work(
         .with_conversation_marker(&published_view(&expected.state)?, || {
             // The outer writer transaction prevents forget/index changes while this
             // read connection checks receipts and the raw owner persists the intent.
-            let verification = MemoryStore::open_read_only(database)?;
+            let verification = MemoryStore::open_host_read_only(database)?;
             verification.with_verified_structured_receipts(
                 &structured_view,
                 &mut |scope, id| read_receipt_delta(store, &expected.state, scope, id),
@@ -203,7 +203,7 @@ pub fn save_structured_summary_response(
 ) -> io::Result<()> {
     let lock = store.lock()?;
     lock.check_snapshot(expected)?;
-    let mut memory = MemoryStore::open(database).map_err(io::Error::other)?;
+    let mut memory = MemoryStore::open_host(database).map_err(io::Error::other)?;
     memory
         .with_conversation_marker(&published_view(&expected.state)?, || {
             lock.save_structured_attempt_response(expected, turn, response)
@@ -240,7 +240,7 @@ pub(super) fn publish_structured_summary_snapshot(
             "Published structured summary does not match the saved response",
         ));
     }
-    let mut memory = MemoryStore::open(database).map_err(io::Error::other)?;
+    let mut memory = MemoryStore::open_host(database).map_err(io::Error::other)?;
     memory
         .enable_structured_memory()
         .map_err(io::Error::other)?;

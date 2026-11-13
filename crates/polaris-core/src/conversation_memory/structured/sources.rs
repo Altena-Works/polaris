@@ -155,7 +155,7 @@ pub fn resolve_source(
 ) -> io::Result<ResolvedStructuredSource> {
     let lock = store.lock()?;
     let current = lock.snapshot()?;
-    let memory = MemoryStore::open(database).map_err(io::Error::other)?;
+    let memory = MemoryStore::open_host(database).map_err(io::Error::other)?;
     crate::conversation_memory::structured_owner::with_verified_receipts(
         store,
         &current,

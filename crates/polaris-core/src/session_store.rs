@@ -1591,7 +1591,7 @@ fn open_session_memory(database: &Path, _create: bool) -> io::Result<MemoryStore
     #[cfg(windows)]
     let memory = MemoryStore::open_windows_protected(database, _create);
     #[cfg(not(windows))]
-    let memory = MemoryStore::open(database);
+    let memory = MemoryStore::open_host(database);
     memory.map_err(io::Error::other)
 }
 

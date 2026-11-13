@@ -16,7 +16,7 @@ impl StrictHistory {
             let query = accepted_query(&snapshot)?;
             // No raw proof, candidate ranking or embedding before this bounded
             // index preflight. It grants no authority to the subsequent result.
-            MemoryStore::open_read_only(database)
+            MemoryStore::open_host_read_only(database)
                 .map_err(io::Error::other)?
                 .preflight_related_summary_scan(&published_view(&snapshot.state)?, query)
                 .map_err(io::Error::other)?;
@@ -33,7 +33,7 @@ impl StrictHistory {
             ));
         }
         let parts = embedded.checked_parts(accepted_query(&current)?)?;
-        let memory = MemoryStore::open_read_only(database).map_err(io::Error::other)?;
+        let memory = MemoryStore::open_host_read_only(database).map_err(io::Error::other)?;
         // The receipt window covers reading the store. Ordering and rendering
         // read nothing from it, so both happen after it closes: holding a
         // verified snapshot open across a judge's network round trip would

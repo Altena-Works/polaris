@@ -986,7 +986,7 @@ impl Writer {
             structured_publication_id: None,
             structured_coverage: None,
         });
-        let mut db = MemoryStore::open(database).map_err(std::io::Error::other)?;
+        let mut db = MemoryStore::open_host(database).map_err(std::io::Error::other)?;
         db.insert_pending_summary(pending)
             .map_err(std::io::Error::other)?;
         frozen::publish(self, &mut db, &view, &pending.id, None, next)
@@ -1058,7 +1058,7 @@ impl Writer {
             structured_publication_id: Some(response.delta.publication.publication_id.clone()),
             structured_coverage: Some(response.coverage.clone()),
         });
-        let mut db = MemoryStore::open(database).map_err(std::io::Error::other)?;
+        let mut db = MemoryStore::open_host(database).map_err(std::io::Error::other)?;
         db.enable_structured_memory()
             .map_err(std::io::Error::other)?;
         db.insert_pending_summary(pending)
@@ -1080,7 +1080,7 @@ impl Writer {
         uri: &str,
     ) -> StoreResult<String> {
         let expected = self.memory_snapshot(target)?;
-        let db = MemoryStore::open(database).map_err(std::io::Error::other)?;
+        let db = MemoryStore::open_host(database).map_err(std::io::Error::other)?;
         frozen::with_receipts(self, target, &expected, &db, |owners| {
             if uri.starts_with("conversation://structured/") {
                 let (publication, source, offset) =
@@ -1153,7 +1153,7 @@ impl Writer {
         self.check_memory_snapshot(target, expected)?;
         expected.structured_view()?;
         expected.related_query()?;
-        let db = MemoryStore::open(database).map_err(std::io::Error::other)?;
+        let db = MemoryStore::open_host(database).map_err(std::io::Error::other)?;
         self.prepare_structured_memory_from_store(target, expected, &db)
     }
 

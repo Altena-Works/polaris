@@ -201,10 +201,10 @@ async fn execute(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]
     let mut store = match &owner {
         Some(owner) => owner.open_store()?,
-        None => MemoryStore::open_read_only(&database)?,
+        None => MemoryStore::open_host_read_only(&database)?,
     };
     #[cfg(not(unix))]
-    let store = MemoryStore::open_read_only(&database)?;
+    let store = MemoryStore::open_host_read_only(&database)?;
     match args.command {
         #[cfg(unix)]
         Command::Import { file } => {

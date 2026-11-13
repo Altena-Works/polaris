@@ -39,7 +39,7 @@ impl StrictHistory {
             }
         };
         let evidence = summary_evidence(&work.source, work.turn, &response.summary)?;
-        let saved = MemoryStore::open(database)
+        let saved = MemoryStore::open_host(database)
             .map_err(io::Error::other)?
             .pending_summary(&evidence.scope, &evidence.id)
             .map_err(io::Error::other)?;
@@ -105,7 +105,7 @@ impl StrictHistory {
     ) -> io::Result<structured::packing::StructuredContext> {
         let lock = store.lock()?;
         lock.check_snapshot(expected)?;
-        let mut memory = MemoryStore::open(database).map_err(io::Error::other)?;
+        let mut memory = MemoryStore::open_host(database).map_err(io::Error::other)?;
         memory
             .enable_structured_memory()
             .map_err(io::Error::other)?;

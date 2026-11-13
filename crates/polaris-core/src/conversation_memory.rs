@@ -111,7 +111,7 @@ fn publish_summary_snapshot(
     }
     expected.validate_complete_turn(turn)?;
     lock.save_snapshot(expected)?;
-    let mut memory = MemoryStore::open(database).map_err(io::Error::other)?;
+    let mut memory = MemoryStore::open_host(database).map_err(io::Error::other)?;
     memory
         .insert_pending_summary(pending)
         .map_err(io::Error::other)?;

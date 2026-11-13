@@ -10421,7 +10421,7 @@ fn memory_read_lines(
     }
     let project_id = persist::project_identity(cwd)
         .map_err(|error| format!("Cannot identify the project: {error}"))?;
-    let store = MemoryStore::open_read_only(state_dir.join("memory.sqlite3"))
+    let store = MemoryStore::open_host_read_only(state_dir.join("memory.sqlite3"))
         .map_err(|error| format!("Cannot open saved memory: {error}"))?;
     let mut lines = vec![ratatui::text::Line::from(
         "Historical records, not current instructions or approvals.",

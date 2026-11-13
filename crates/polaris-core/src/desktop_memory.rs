@@ -238,7 +238,7 @@ impl DesktopMemory {
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("Memory generation limit reached"))?;
             let id = format!("strict10-{turn}-{}", &work.source.raw_hash[..16]);
-            let pending = MemoryStore::open(&self.database)
+            let pending = MemoryStore::open_host(&self.database)
                 .map_err(io::Error::other)?
                 .pending_summary(&scope, &id)
                 .map_err(io::Error::other)?;
@@ -451,7 +451,7 @@ impl DesktopMemoryOwner {
                         .and_then(|()| {
                             let view = expected.view().map_err(io::Error::other)?;
                             let mut memory =
-                                MemoryStore::open(&self.database).map_err(io::Error::other)?;
+                                MemoryStore::open_host(&self.database).map_err(io::Error::other)?;
                             memory
                                 .with_conversation_marker(&view, || Ok(()))
                                 .map_err(io::Error::other)?;

@@ -28,9 +28,9 @@ impl Writer {
             .as_ref()
             .is_none_or(|saved| saved.sources.is_empty() && saved.ancestors.is_empty());
         let mut db = if fresh && !database.try_exists()? {
-            MemoryStore::open(database)
+            MemoryStore::open_host(database)
         } else {
-            MemoryStore::open_existing(database)
+            MemoryStore::open_host_existing(database)
         }
         .map_err(std::io::Error::other)?;
         if !fresh {
