@@ -38,7 +38,7 @@ impl NativeFixture {
         let id = crate::project::project_id(&project);
         states.child(OsStr::new(&id), true).unwrap();
         let state = std::fs::canonicalize(root.join("state").join(id)).unwrap();
-        let owner = crate::project_mutation::ProjectMutationOwnerV1::at_store_root(
+        let owner = crate::project_mutation::ProjectMutationOwnerV1::at_store_root_for_test(
             &state.join("rewind-workspace"),
         )
         .unwrap();

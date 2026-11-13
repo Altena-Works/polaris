@@ -153,7 +153,9 @@ fn bytes(file: &WindowsFamilyFile, maximum: u64) -> Result<Vec<u8>> {
     reader.seek(SeekFrom::Start(0))?;
     let mut body = Vec::new();
     reader
-        .take(maximum.saturating_add(1))
+        // Read only the versioned length. In particular an empty owner lock
+        // needs no ReadFile against a byte range held by another open handle.
+        .take(before.1)
         .read_to_end(&mut body)?;
     if body.len() as u64 != before.1 || file.version()? != before {
         return Err(ManagementEffectStoreError::InvalidStore);

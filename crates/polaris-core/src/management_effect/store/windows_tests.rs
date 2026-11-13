@@ -32,7 +32,7 @@ fn native_fixture(
         .unwrap();
     let project = root.join("project");
     let state = root.join("state");
-    let owner = crate::project_mutation::ProjectMutationOwnerV1::at_store_root(
+    let owner = crate::project_mutation::ProjectMutationOwnerV1::at_store_root_for_test(
         &state.join("rewind-workspace"),
     )
     .unwrap();

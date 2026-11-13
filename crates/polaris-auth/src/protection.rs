@@ -1055,7 +1055,14 @@ mod windows {
             let information = buffer.as_mut_ptr().cast::<RenameInformation>();
             unsafe {
                 (*information).replace_if_exists = 0;
-                (*information).root_directory = destination.as_raw_handle();
+                // A simple same-directory name needs no target root handle.
+                // The retained source lease excludes movers; require the same
+                // parent pin, not a pathname or a truncated identity match.
+                (*information).root_directory = if Arc::ptr_eq(&self.parent.0, &destination.0) {
+                    null_mut()
+                } else {
+                    destination.as_raw_handle()
+                };
                 (*information).file_name_length = ((name.len() - 1) * 2) as u32;
                 std::ptr::copy_nonoverlapping(
                     name.as_ptr(),
@@ -1153,7 +1160,10 @@ mod windows {
             let information = buffer.as_mut_ptr().cast::<RenameInformation>();
             unsafe {
                 (*information).replace_if_exists = 0;
-                (*information).root_directory = self.directory.as_raw_handle();
+                // Both validated child names belong to this retained parent.
+                // The source directory lease excludes movers, so a same-parent
+                // rename uses a simple name and NULL root (never the CWD).
+                (*information).root_directory = null_mut();
                 (*information).file_name_length = ((name.len() - 1) * 2) as u32;
                 std::ptr::copy_nonoverlapping(
                     name.as_ptr(),

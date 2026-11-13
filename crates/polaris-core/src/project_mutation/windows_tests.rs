@@ -47,15 +47,45 @@ fn native_case(name: &str) -> PathBuf {
 fn native_owner(name: &str) -> (PathBuf, ProjectMutationOwnerV1) {
     let state = native_case(name).join("state");
     let root = WindowsPrivateRoot::create_new(&state).unwrap();
-    let owner = ProjectMutationOwnerV1::at_store_root(&state.join("rewind-workspace")).unwrap();
+    let owner =
+        ProjectMutationOwnerV1::at_store_root_for_test(&state.join("rewind-workspace")).unwrap();
     root.revalidate().unwrap();
     (state, owner)
 }
 
 #[test]
+fn windows_project_lease_entry_is_rechecked_before_acquisition_and_while_held() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ALLOWED: AtomicBool = AtomicBool::new(true);
+    fn verify() -> Result<(), ProjectMutationError> {
+        if ALLOWED.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(ProjectMutationError::Io(unsupported()))
+        }
+    }
+    let (state, initial) = native_owner("entry-check");
+    let owner =
+        ProjectMutationOwnerV1::open_existing_with_verifier(&initial.store_root, verify).unwrap();
+    let lease = owner.try_mutation().unwrap();
+    assert_eq!(
+        lease.windows_store_identity(),
+        owner.windows.root.identity()
+    );
+    ProjectReadLeaseV1::Mutation(&lease).verify(&state).unwrap();
+    ALLOWED.store(false, Ordering::SeqCst);
+    assert!(ProjectReadLeaseV1::Mutation(&lease).verify(&state).is_err());
+    assert!(owner.try_activity().is_err());
+    drop(lease);
+    assert!(owner.try_mutation().is_err());
+    ALLOWED.store(true, Ordering::SeqCst);
+    owner.try_mutation().unwrap();
+}
+
+#[test]
 fn windows_project_lease_binding_and_shared_exclusion() {
     let (state, owner) = native_owner("shared");
-    let other = ProjectMutationOwnerV1::open_existing(owner.store_root.as_path()).unwrap();
+    let other = ProjectMutationOwnerV1::open_existing_for_test(owner.store_root.as_path()).unwrap();
     let first = owner.try_activity().unwrap();
     let second = other.try_activity().unwrap();
     assert_eq!(first.store_identity(), second.store_identity());
@@ -113,7 +143,7 @@ fn windows_project_lease_initializes_and_preserves_existing_lock_bytes() {
     file.flush().unwrap();
     drop(file);
     let before = names(&owner.store_root);
-    let reopened = ProjectMutationOwnerV1::at_store_root(&owner.store_root).unwrap();
+    let reopened = ProjectMutationOwnerV1::at_store_root_for_test(&owner.store_root).unwrap();
     let lease = reopened.try_mutation().unwrap();
     ProjectReadLeaseV1::Mutation(&lease).verify(&state).unwrap();
     drop(lease);
@@ -166,8 +196,8 @@ fn windows_project_lease_rejects_inherited_root_without_repair() {
     let identity = pin.identity();
     let before = names(&path);
     for result in [
-        ProjectMutationOwnerV1::at_store_root(&path),
-        ProjectMutationOwnerV1::open_existing(&path),
+        ProjectMutationOwnerV1::at_store_root_for_test(&path),
+        ProjectMutationOwnerV1::open_existing_for_test(&path),
     ] {
         assert!(matches!(result, Err(ProjectMutationError::InvalidStore(_))));
     }
@@ -184,11 +214,11 @@ fn windows_project_lease_rejects_inherited_root_without_repair() {
 fn windows_project_lease_open_existing_never_initializes() {
     let case = native_case("missing");
     let absent = case.join("absent");
-    assert!(ProjectMutationOwnerV1::open_existing(&absent).is_err());
+    assert!(ProjectMutationOwnerV1::open_existing_for_test(&absent).is_err());
     assert!(!absent.exists());
     let empty = case.join("empty");
     let private = WindowsPrivateRoot::create_new(&empty).unwrap();
-    assert!(ProjectMutationOwnerV1::open_existing(&empty).is_err());
+    assert!(ProjectMutationOwnerV1::open_existing_for_test(&empty).is_err());
     assert!(names(&empty).is_empty());
     private.revalidate().unwrap();
 }
@@ -341,7 +371,8 @@ fn native_project_lease_child() {
     let state = PathBuf::from(std::env::var_os("POLARIS_LEASE_CHILD_STATE").expect("child state"));
     let mode = std::env::var("POLARIS_LEASE_CHILD_MODE").expect("child mode");
     let nonce = std::env::var("POLARIS_LEASE_CHILD_NONCE").expect("child nonce");
-    let owner = ProjectMutationOwnerV1::open_existing(&state.join("rewind-workspace")).unwrap();
+    let owner =
+        ProjectMutationOwnerV1::open_existing_for_test(&state.join("rewind-workspace")).unwrap();
     let hold = |read: ProjectReadLeaseV1<'_>| {
         read.verify(&state).unwrap();
         println!("LEASE-READY:{nonce}:{mode}");

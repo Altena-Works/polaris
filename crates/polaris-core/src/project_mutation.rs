@@ -33,7 +33,7 @@ pub enum ProjectMutationError {
 pub struct ProjectMutationOwnerV1 {
     store_root: PathBuf,
     directory: File,
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     windows: Arc<WindowsLeaseStore>,
 }
 
@@ -354,11 +354,11 @@ pub(crate) fn directory_names_bounded(
     Ok(names)
 }
 
-#[cfg(not(all(test, windows)))]
+#[cfg(not(windows))]
 #[derive(Debug)]
 struct LockGuard(File);
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 #[derive(Debug)]
 struct LockGuard(WindowsLeaseGuard);
 
@@ -399,6 +399,13 @@ impl ProjectMutationLeaseBindingV1 {
 }
 
 impl ProjectMutationLeaseV1 {
+    /// Complete Windows identity; the Unix-shaped tuple below is compatibility
+    /// metadata and must not be used as Windows mutation authority.
+    #[cfg(windows)]
+    pub fn windows_store_identity(&self) -> WindowsFileIdentity {
+        self._guard.0.store.root.identity()
+    }
+
     pub(crate) fn bind_identity(&self) -> ProjectMutationLeaseBindingV1 {
         ProjectMutationLeaseBindingV1 {
             instance: Arc::clone(&self.instance),
@@ -425,6 +432,11 @@ pub struct ProjectActivityLeaseV1 {
 }
 
 impl ProjectActivityLeaseV1 {
+    #[cfg(windows)]
+    pub fn windows_store_identity(&self) -> WindowsFileIdentity {
+        self._guard.0.store.root.identity()
+    }
+
     pub fn store_root(&self) -> &Path {
         &self.store_root
     }
@@ -505,26 +517,27 @@ fn unsupported() -> std::io::Error {
 
 #[cfg(not(unix))]
 impl ProjectMutationOwnerV1 {
+    #[cfg(not(windows))]
     pub fn for_project(_project_root: &Path) -> Result<Self, ProjectMutationError> {
         Err(ProjectMutationError::Io(unsupported()))
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub(crate) fn at_store_root(_store_root: &Path) -> Result<Self, ProjectMutationError> {
         Err(ProjectMutationError::Io(unsupported()))
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub(crate) fn open_existing(_store_root: &Path) -> Result<Self, ProjectMutationError> {
         Err(ProjectMutationError::Io(unsupported()))
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn try_mutation(&self) -> Result<ProjectMutationLeaseV1, ProjectMutationError> {
         Err(ProjectMutationError::Io(unsupported()))
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn try_activity(&self) -> Result<ProjectActivityLeaseV1, ProjectMutationError> {
         Err(ProjectMutationError::Io(unsupported()))
     }
@@ -550,24 +563,30 @@ impl ProjectActivityLeaseV1 {
     }
 }
 
-#[cfg(all(not(unix), not(all(test, windows))))]
+#[cfg(not(any(unix, windows)))]
 impl ProjectReadLeaseV1<'_> {
     pub(crate) fn verify(self, _state: &Path) -> Result<(), ProjectMutationError> {
         Err(ProjectMutationError::Io(unsupported()))
     }
 }
 
-// Native owners stay unit-test-only until the complete Windows owner gates pass.
-#[cfg(all(test, windows))]
-use polaris_auth::protection::{WindowsFileIdentity, WindowsFileLock, WindowsPrivateRoot};
+// Windows owners retain process entry admission and complete native identities.
+#[cfg(windows)]
+use polaris_auth::protection::{
+    WindowsFamilyDirectory, WindowsFileIdentity, WindowsFileLock, WindowsPinnedDirectory,
+    WindowsPrivateRoot,
+};
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 struct WindowsLeaseStore {
     root: WindowsPrivateRoot,
     lease_identity: WindowsFileIdentity,
+    verify_entry: fn() -> Result<(), ProjectMutationError>,
+    project: Option<WindowsPinnedDirectory>,
+    state: Option<WindowsFamilyDirectory>,
 }
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 impl std::fmt::Debug for WindowsLeaseStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WindowsLeaseStore")
@@ -577,14 +596,14 @@ impl std::fmt::Debug for WindowsLeaseStore {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 #[derive(Debug)]
 struct WindowsLeaseGuard {
     file: WindowsFileLock,
     store: Arc<WindowsLeaseStore>,
 }
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 fn windows_error(error: polaris_auth::AuthError, path: &Path) -> ProjectMutationError {
     match error {
         polaris_auth::AuthError::Busy => ProjectMutationError::Busy,
@@ -593,7 +612,7 @@ fn windows_error(error: polaris_auth::AuthError, path: &Path) -> ProjectMutation
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 fn windows_legacy_identity(file: &File) -> std::io::Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -614,10 +633,72 @@ fn windows_legacy_identity(file: &File) -> std::io::Result<(u64, u64)> {
     Ok((u64::from(info.dwVolumeSerialNumber), index))
 }
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 impl ProjectMutationOwnerV1 {
+    /// The same project-wide writer. Create only private state beneath the
+    /// configured data root; existing loose state is refused, never repaired.
+    pub fn for_project(project_root: &Path) -> Result<Self, ProjectMutationError> {
+        windows_entry_admission()?;
+        let original = WindowsPinnedDirectory::open_existing(project_root)
+            .map_err(|error| windows_error(error, project_root))?;
+        let project_path = crate::project::resolve_root(project_root);
+        let project = WindowsPinnedDirectory::open_existing(&project_path)
+            .map_err(|error| windows_error(error, &project_path))?;
+        let data_path = crate::project::storage_root_from_env()?;
+        let private = windows_private_root(&data_path)?;
+        let data = WindowsFamilyDirectory::open_existing(&data_path)
+            .map_err(|error| windows_error(error, &data_path))?;
+        if data.identity() != private.identity() {
+            return Err(ProjectMutationError::InvalidStore(data_path));
+        }
+        let states = windows_private_child(&data, "state", &data_path)?;
+        let id = crate::project::project_id(&project_path);
+        let state = windows_private_child(&states, &id, &data_path)?;
+        let lease_root = windows_private_child(&state, "rewind-workspace", &data_path)?;
+        let path = data_path.join("state").join(id).join("rewind-workspace");
+        let mut owner = Self::at_store_root(&path)?;
+        // The file is durable before the directory entries and their ancestors.
+        for directory in [&lease_root, &state, &states, &data] {
+            directory
+                .sync_all()
+                .map_err(|error| windows_error(error, &path))?;
+        }
+        original
+            .revalidate()
+            .map_err(|error| windows_error(error, project_root))?;
+        project
+            .revalidate()
+            .map_err(|error| windows_error(error, &project_path))?;
+        windows_entry_admission()?;
+        let store = Arc::get_mut(&mut owner.windows)
+            .ok_or_else(|| ProjectMutationError::InvalidStore(path))?;
+        store.project = Some(project);
+        store.state = Some(state);
+        Ok(owner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at_store_root_for_test(path: &Path) -> Result<Self, ProjectMutationError> {
+        windows_fixture_path(path)?;
+        Self::at_store_root_with_verifier(path, || Ok(()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_existing_for_test(path: &Path) -> Result<Self, ProjectMutationError> {
+        windows_fixture_path(path)?;
+        Self::open_existing_with_verifier(path, || Ok(()))
+    }
+
     pub(crate) fn at_store_root(store_root: &Path) -> Result<Self, ProjectMutationError> {
+        Self::at_store_root_with_verifier(store_root, windows_entry_admission)
+    }
+
+    fn at_store_root_with_verifier(
+        store_root: &Path,
+        verify_entry: fn() -> Result<(), ProjectMutationError>,
+    ) -> Result<Self, ProjectMutationError> {
         use polaris_auth::AuthError;
+        verify_entry()?;
         let root = match WindowsPrivateRoot::open_existing(store_root) {
             Ok(root) => root,
             Err(AuthError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -652,18 +733,30 @@ impl ProjectMutationOwnerV1 {
             }
             Err(error) => return Err(windows_error(error, store_root)),
         }
-        Self::from_windows_root(store_root, root)
+        WindowsFamilyDirectory::open_existing(store_root)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| windows_error(error, store_root))?;
+        Self::from_windows_root(store_root, root, verify_entry)
     }
 
     pub(crate) fn open_existing(store_root: &Path) -> Result<Self, ProjectMutationError> {
+        Self::open_existing_with_verifier(store_root, windows_entry_admission)
+    }
+
+    fn open_existing_with_verifier(
+        store_root: &Path,
+        verify_entry: fn() -> Result<(), ProjectMutationError>,
+    ) -> Result<Self, ProjectMutationError> {
+        verify_entry()?;
         let root = WindowsPrivateRoot::open_existing(store_root)
             .map_err(|error| windows_error(error, store_root))?;
-        Self::from_windows_root(store_root, root)
+        Self::from_windows_root(store_root, root, verify_entry)
     }
 
     fn from_windows_root(
         store_root: &Path,
         root: WindowsPrivateRoot,
+        verify_entry: fn() -> Result<(), ProjectMutationError>,
     ) -> Result<Self, ProjectMutationError> {
         use std::os::windows::io::AsHandle;
         let file = root
@@ -674,12 +767,16 @@ impl ProjectMutationOwnerV1 {
             .map_err(|error| windows_error(error, store_root))?;
         let directory = File::from(root.directory().as_handle().try_clone_to_owned()?);
         windows_legacy_identity(&directory)?;
+        verify_entry()?;
         Ok(Self {
             store_root: store_root.to_owned(),
             directory,
             windows: Arc::new(WindowsLeaseStore {
                 root,
                 lease_identity,
+                verify_entry,
+                project: None,
+                state: None,
             }),
         })
     }
@@ -704,6 +801,7 @@ impl ProjectMutationOwnerV1 {
     }
 
     fn windows_lock(&self, exclusive: bool) -> Result<LockGuard, ProjectMutationError> {
+        (self.windows.verify_entry)()?;
         let file = self
             .windows
             .root
@@ -727,9 +825,20 @@ impl ProjectMutationOwnerV1 {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 impl WindowsLeaseGuard {
     fn verify(&self, store_root: &Path) -> Result<(), ProjectMutationError> {
+        (self.store.verify_entry)()?;
+        if let Some(project) = &self.store.project {
+            project
+                .revalidate()
+                .map_err(|error| windows_error(error, store_root))?;
+        }
+        if let Some(state) = &self.store.state {
+            state
+                .revalidate()
+                .map_err(|error| windows_error(error, store_root))?;
+        }
         self.file
             .revalidate()
             .map_err(|error| windows_error(error, store_root))?;
@@ -754,7 +863,71 @@ impl WindowsLeaseGuard {
     }
 }
 
+#[cfg(windows)]
+fn windows_entry_admission() -> Result<(), ProjectMutationError> {
+    polaris_mcp::entry_gate::verify_current_entry()
+        .map_err(|_| ProjectMutationError::Io(unsupported()))
+}
+
 #[cfg(all(test, windows))]
+fn windows_fixture_path(path: &Path) -> Result<(), ProjectMutationError> {
+    let invalid = || ProjectMutationError::InvalidStore(path.to_owned());
+    let root = std::env::var_os("POLARIS_WINDOWS_STORAGE_TEST_ROOT").ok_or_else(invalid)?;
+    let root = PathBuf::from(root).canonicalize()?;
+    let parent = path.parent().ok_or_else(invalid)?.canonicalize()?;
+    if !parent.starts_with(root) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_private_root(path: &Path) -> Result<WindowsPrivateRoot, ProjectMutationError> {
+    use polaris_auth::AuthError;
+    windows_entry_admission()?;
+    match WindowsPrivateRoot::open_existing(path) {
+        Ok(root) => Ok(root),
+        Err(AuthError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            match WindowsPrivateRoot::create_new(path) {
+                Ok(root) => Ok(root),
+                Err(AuthError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    WindowsPrivateRoot::open_existing(path)
+                        .map_err(|error| windows_error(error, path))
+                }
+                Err(error) => Err(windows_error(error, path)),
+            }
+        }
+        Err(error) => Err(windows_error(error, path)),
+    }
+}
+
+#[cfg(windows)]
+fn windows_private_child(
+    parent: &WindowsFamilyDirectory,
+    name: &str,
+    path: &Path,
+) -> Result<WindowsFamilyDirectory, ProjectMutationError> {
+    use polaris_auth::AuthError;
+    windows_entry_admission()?;
+    let name = std::ffi::OsStr::new(name);
+    match parent.child(name, false) {
+        Ok(child) => Ok(child),
+        Err(AuthError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            match parent.child(name, true) {
+                Ok(child) => Ok(child),
+                Err(AuthError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    parent
+                        .child(name, false)
+                        .map_err(|error| windows_error(error, path))
+                }
+                Err(error) => Err(windows_error(error, path)),
+            }
+        }
+        Err(error) => Err(windows_error(error, path)),
+    }
+}
+
+#[cfg(windows)]
 impl ProjectReadLeaseV1<'_> {
     pub(crate) fn verify(self, state: &Path) -> Result<(), ProjectMutationError> {
         let expected = state.join("rewind-workspace");
