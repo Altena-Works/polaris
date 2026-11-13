@@ -376,7 +376,11 @@ fn check_preimage(
                 .join(&current.state.session_id),
         )?;
     #[cfg(windows)]
-    let same_root = windows_session_root_matches(session, &current.state.session_id)?;
+    let same_root = crate::windows_fs::session_root_matches(
+        &session.data_root,
+        session.store.directory(),
+        &current.state.session_id,
+    )?;
     if !same_root {
         return Err(invalid("Management effect and target session project mismatch").into());
     }
@@ -387,28 +391,4 @@ fn check_preimage(
         return Err(SessionSettingsError::StalePreview);
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn windows_session_root_matches(session: &PersistedSession, id: &str) -> io::Result<bool> {
-    use polaris_auth::{AuthError, protection::WindowsFamilyDirectory};
-    fn error(error: AuthError) -> io::Error {
-        match error {
-            AuthError::Io(error) => error,
-            _ => invalid("Unqualified session settings storage"),
-        }
-    }
-    crate::windows_fs::verify_store_entry(&session.data_root)?;
-    let actual = WindowsFamilyDirectory::open_existing(session.store.directory()).map_err(error)?;
-    let data = WindowsFamilyDirectory::open_existing(&session.data_root).map_err(error)?;
-    let sessions = data
-        .child(std::ffi::OsStr::new("sessions-v2"), false)
-        .map_err(error)?;
-    let expected = sessions
-        .child(std::ffi::OsStr::new(id), false)
-        .map_err(error)?;
-    let matches = actual.identity() == expected.identity();
-    actual.revalidate().map_err(error)?;
-    expected.revalidate().map_err(error)?;
-    Ok(matches)
 }

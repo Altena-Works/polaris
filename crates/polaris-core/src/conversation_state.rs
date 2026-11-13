@@ -2425,11 +2425,17 @@ fn windows_error(error: polaris_auth::AuthError) -> io::Error {
 }
 #[cfg(windows)]
 pub(crate) fn windows_state_admission(state: &ConversationStateV2) -> io::Result<()> {
-    // Structured receipts and workflow/workspace owners retain their refusal.
+    // Workflow metadata is supported; artifact and verification owners are not.
     if state.history_mode == HistoryMode::Structured10
-        || state.workflow_config.is_some()
         || state.structured_coverage.is_some()
         || !state.visible_structured_publication_ids.is_empty()
+        || state.workflow_artifacts != WorkflowArtifactGraphV1::default()
+        || state.verification_checkpoint.is_some()
+        || state.workflow.active_change_contract.is_some()
+        || state.workflow.active_feature.is_some()
+        || state.workflow.active_task.is_some()
+        || state.gates.verification.is_some()
+        || state.gates.convergence.is_some()
     {
         return Err(windows_unsupported());
     }

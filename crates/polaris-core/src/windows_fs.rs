@@ -30,6 +30,37 @@ pub(crate) fn verify_store_entry(data_root: &std::path::Path) -> std::io::Result
     })
 }
 
+pub(crate) fn session_root_matches(
+    data_root: &std::path::Path,
+    actual_path: &std::path::Path,
+    id: &str,
+) -> std::io::Result<bool> {
+    use polaris_auth::{AuthError, protection::WindowsFamilyDirectory};
+    use std::io;
+    fn error(error: AuthError) -> io::Error {
+        match error {
+            AuthError::Io(error) => error,
+            _ => io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unqualified conversation storage",
+            ),
+        }
+    }
+    verify_store_entry(data_root)?;
+    let actual = WindowsFamilyDirectory::open_existing(actual_path).map_err(error)?;
+    let data = WindowsFamilyDirectory::open_existing(data_root).map_err(error)?;
+    let sessions = data
+        .child(std::ffi::OsStr::new("sessions-v2"), false)
+        .map_err(error)?;
+    let expected = sessions
+        .child(std::ffi::OsStr::new(id), false)
+        .map_err(error)?;
+    let matches = actual.identity() == expected.identity();
+    actual.revalidate().map_err(error)?;
+    expected.revalidate().map_err(error)?;
+    Ok(matches)
+}
+
 #[cfg(test)]
 mod tests {
     use polaris_auth::AuthError;

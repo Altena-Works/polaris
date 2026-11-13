@@ -306,14 +306,6 @@ impl SessionSwitchOwner<'_> {
         if inventory.encoded() != "T06" {
             return Err(ManagementEffectStoreError::InvalidInventoryContract.into());
         }
-        #[cfg(windows)]
-        if workflow.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Workflow storage is unavailable on Windows",
-            )
-            .into());
-        }
         let source_snapshot = source.map(PersistedSession::snapshot).transpose()?;
         if source_snapshot
             .as_ref()

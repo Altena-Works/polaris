@@ -595,7 +595,7 @@ impl ManagementEffectInspectV1 {
 }
 
 impl ManagementEffectStoreV1 {
-    pub(super) fn windows_state_identity(&self) -> Result<WindowsFileIdentity> {
+    pub(crate) fn windows_state_identity(&self) -> Result<WindowsFileIdentity> {
         self.windows()?.directory(&self.root)?;
         Ok(self.windows()?.state.identity())
     }

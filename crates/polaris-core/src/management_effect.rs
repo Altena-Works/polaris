@@ -16,7 +16,7 @@ pub(crate) use store::generation::{
     ManagementMigrationAnchorV2, ManagementMigrationAnchorsV2, ManagementMigrationTreeV2,
 };
 pub mod v2;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod workflow_change;
 #[cfg(unix)]
 pub mod workspace_change;
@@ -32,7 +32,7 @@ pub use store::{
     ManagementEffectInspectedFileV1, ManagementEffectLimitsV1, ManagementEffectStoreError,
     ManagementEffectStoreV1, ManagementEffectTailV1,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use workflow_change::{
     WorkflowChangeError, WorkflowChangeOwner, WorkflowChangePreviewV1, WorkflowEffectInventoryV1,
     WorkflowPreparedChangeV1,

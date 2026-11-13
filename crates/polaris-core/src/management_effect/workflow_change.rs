@@ -17,16 +17,22 @@ use crate::{
     workflow::SessionWorkflow,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::{
     ffi::{CStr, CString},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
-    path::Path,
 };
+use std::{io, path::Path};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::*;
 
 const DIRECTORY: &str = "workflow-effects-v1";
 const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
@@ -129,6 +135,7 @@ pub struct WorkflowChangeOwner<'a> {
 }
 
 impl WorkflowChangeOwner<'_> {
+    #[cfg(unix)]
     fn validate_binding(&self) -> Result<(), WorkflowChangeError> {
         let supplied = fs::canonicalize(self.state_dir)?;
         if supplied != self.effects.state_dir()
@@ -137,6 +144,11 @@ impl WorkflowChangeOwner<'_> {
             return Err(WorkflowChangeError::DescriptorMismatch);
         }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn validate_binding(&self) -> Result<(), WorkflowChangeError> {
+        windows::validate_binding(self)
     }
 
     /// This is deliberately lease-free so a UI can show its exact target and
@@ -208,6 +220,10 @@ impl WorkflowChangeOwner<'_> {
         {
             return Err(WorkflowChangeError::StalePreview);
         }
+        #[cfg(windows)]
+        windows::validate_session(self, session, &current)?;
+        #[cfg(windows)]
+        crate::conversation_state::windows_state_admission(&preview.candidate)?;
         let descriptor = WorkflowDescriptorV1::from_preview(
             operation_id,
             preview,
@@ -287,6 +303,8 @@ impl WorkflowChangeOwner<'_> {
         change: &WorkflowPreparedChangeV1,
     ) -> Result<ConversationSnapshot, WorkflowChangeError> {
         self.validate_binding()?;
+        #[cfg(windows)]
+        windows::validate_session(self, session, &session.snapshot()?)?;
         let descriptor = read_descriptor(
             self.state_dir,
             self.lease,
@@ -376,6 +394,10 @@ impl WorkflowChangeOwner<'_> {
         project_id: &str,
     ) -> Result<(), WorkflowChangeError> {
         self.validate_binding()?;
+        #[cfg(windows)]
+        self.lease
+            .verify_windows_project(Path::new(project_id))
+            .map_err(|_| WorkflowChangeError::DescriptorMismatch)?;
         let Some(effect) = self.effects.blocker()? else {
             return Ok(());
         };
@@ -410,6 +432,8 @@ impl WorkflowChangeOwner<'_> {
         let session =
             PersistedSession::open(data_root, database, project_id, &descriptor.session_id)?;
         let snapshot = session.snapshot()?;
+        #[cfg(windows)]
+        windows::validate_session(self, &session, &snapshot)?;
         if snapshot.state.project_id != project_id
             || snapshot.state.session_id != descriptor.session_id
         {
@@ -674,6 +698,7 @@ fn descriptor_bytes(descriptor: &WorkflowDescriptorV1) -> Result<Vec<u8>, Workfl
     Ok(bytes)
 }
 
+#[cfg(unix)]
 fn descriptor_root(
     state_dir: &Path,
     lease: &ProjectMutationLeaseV1,
@@ -730,6 +755,7 @@ fn descriptor_root(
     Ok(directory)
 }
 
+#[cfg(unix)]
 fn descriptor_file(
     directory: &File,
     operation_id: ManagementOperationIdV1,
@@ -752,6 +778,7 @@ fn descriptor_file(
     }
 }
 
+#[cfg(unix)]
 fn descriptor_entries(directory: &File) -> Result<Vec<String>, WorkflowChangeError> {
     let fd = unsafe { libc::dup(directory.as_raw_fd()) };
     if fd < 0 {
@@ -798,6 +825,7 @@ fn descriptor_entries(directory: &File) -> Result<Vec<String>, WorkflowChangeErr
     result
 }
 
+#[cfg(unix)]
 fn descriptor_entry_stat(directory: &File, name: &str) -> Result<libc::stat, WorkflowChangeError> {
     let name = CString::new(name).map_err(|_| WorkflowChangeError::DescriptorMismatch)?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -824,6 +852,7 @@ fn descriptor_entry_stat(directory: &File, name: &str) -> Result<libc::stat, Wor
     Ok(stat)
 }
 
+#[cfg(unix)]
 fn gc_terminal(
     directory: &File,
     effects: &ManagementEffectStoreV1,
@@ -850,6 +879,7 @@ fn gc_terminal(
     Ok(())
 }
 
+#[cfg(unix)]
 fn ensure_capacity(
     directory: &File,
     effects: &ManagementEffectStoreV1,
@@ -877,6 +907,7 @@ fn ensure_capacity(
     Ok(())
 }
 
+#[cfg(unix)]
 fn write_descriptor(
     state_dir: &Path,
     lease: &ProjectMutationLeaseV1,
@@ -919,18 +950,14 @@ fn read_descriptor(
     read_descriptor_effect(state_dir, lease, &effect, project)
 }
 
-fn read_descriptor_effect(
+#[cfg(unix)]
+fn read_descriptor_bytes(
     state_dir: &Path,
     lease: &ProjectMutationLeaseV1,
-    effect: &super::ManagementEffectSnapshotV1,
-    project: ManagementEffectHashV1,
-) -> Result<WorkflowDescriptorV1, WorkflowChangeError> {
+    id: ManagementOperationIdV1,
+) -> Result<Vec<u8>, WorkflowChangeError> {
     let root = descriptor_root(state_dir, lease)?;
-    let file = descriptor_file(
-        &root,
-        effect.request.operation_id,
-        libc::O_RDONLY | libc::O_NOFOLLOW,
-    )?;
+    let file = descriptor_file(&root, id, libc::O_RDONLY | libc::O_NOFOLLOW)?;
     let meta = file.metadata()?;
     if !meta.file_type().is_file()
         || meta.file_type().is_symlink()
@@ -944,6 +971,16 @@ fn read_descriptor_effect(
     let mut bytes = Vec::new();
     file.take((MAX_DESCRIPTOR_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_descriptor_effect(
+    state_dir: &Path,
+    lease: &ProjectMutationLeaseV1,
+    effect: &super::ManagementEffectSnapshotV1,
+    project: ManagementEffectHashV1,
+) -> Result<WorkflowDescriptorV1, WorkflowChangeError> {
+    let bytes = read_descriptor_bytes(state_dir, lease, effect.request.operation_id)?;
     let descriptor: WorkflowDescriptorV1 = serde_json::from_slice(&bytes)?;
     if bytes.len() > MAX_DESCRIPTOR_BYTES
         || descriptor_bytes(&descriptor)? != bytes
@@ -967,6 +1004,7 @@ fn read_descriptor_effect(
     Ok(descriptor)
 }
 
+#[cfg(unix)]
 fn remove_descriptor(
     state_dir: &Path,
     lease: &ProjectMutationLeaseV1,
@@ -983,7 +1021,7 @@ fn remove_descriptor(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::{

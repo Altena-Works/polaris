@@ -172,10 +172,6 @@ impl PersistedSession {
         mode: HistoryMode,
         workflow: Option<&SessionWorkflow>,
     ) -> io::Result<ConversationStateV2> {
-        #[cfg(windows)]
-        if workflow.is_some() {
-            windows_refuse_owner()?;
-        }
         let mut state = ConversationStateV2::new(project_id.into(), session_id.into())?;
         state.history_mode = mode;
         if let Some(workflow) = workflow {
@@ -186,6 +182,8 @@ impl PersistedSession {
             state.gates = workflow.gates.clone();
             state.workflow_artifacts = workflow.artifact_graph().clone();
         }
+        #[cfg(windows)]
+        crate::conversation_state::windows_state_admission(&state)?;
         Ok(state)
     }
 
@@ -358,7 +356,7 @@ impl PersistedSession {
         candidate: ConversationStateV2,
     ) -> io::Result<ConversationSnapshot> {
         #[cfg(windows)]
-        windows_refuse_owner()?;
+        crate::conversation_state::windows_state_admission(&candidate)?;
         let mut cursor = self.cursor()?;
         let mut lock = self.store.lock()?;
         let before = lock.snapshot()?;
@@ -977,13 +975,21 @@ impl PersistedSession {
         workflow: Option<&SessionWorkflow>,
         admission: Option<(&str, &str)>,
     ) -> io::Result<Option<crate::request_input::SourceBinding>> {
-        #[cfg(windows)]
-        if workflow.is_some() {
-            windows_refuse_owner()?;
-        }
         let mut cursor = self.cursor()?;
         let mut lock = self.store.lock()?;
         let before = lock.snapshot()?;
+        #[cfg(windows)]
+        if let Some(workflow) = workflow {
+            let mut candidate = before.state.clone();
+            candidate.workflow_config = Some(
+                crate::conversation_state::SavedWorkflowConfigV1::capture(&workflow.config),
+            );
+            candidate.workflow = workflow.state();
+            candidate.gates = workflow.gates.clone();
+            candidate.workflow_artifacts = workflow.artifact_graph().clone();
+            candidate.validate()?;
+            crate::conversation_state::windows_state_admission(&candidate)?;
+        }
         if before.state.generation != *cursor {
             return Err(io::Error::other(
                 "Storage generation changed. Stopped with the original text retained",
@@ -1426,8 +1432,6 @@ impl PersistedSession {
         &self,
         mut config: WorkflowConfig,
     ) -> io::Result<(SessionWorkflow, bool)> {
-        #[cfg(windows)]
-        windows_refuse_owner()?;
         let state = self.snapshot()?.state;
         if let Some(reference) = &state.workflow.active_change_contract {
             let store = WorkflowArtifactStore::open(&self.data_root, &state.project_id)?;
@@ -1593,14 +1597,6 @@ fn open_session_memory(database: &Path, _create: bool) -> io::Result<MemoryStore
     #[cfg(not(windows))]
     let memory = MemoryStore::open_host(database);
     memory.map_err(io::Error::other)
-}
-
-#[cfg(windows)]
-fn windows_refuse_owner() -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "Private artifact/workflow storage is unavailable on Windows",
-    ))
 }
 
 #[cfg(windows)]
