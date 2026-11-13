@@ -8,9 +8,9 @@ use super::{
     remote_intent::{SyncDigestV1, SyncRemoteIntentStateV2},
 };
 #[cfg(unix)]
-use crate::{
-    management_effect::ManagementEffectStateV1 as State, project_mutation::ProjectMutationOwnerV1,
-};
+use crate::management_effect::ManagementEffectStateV1 as State;
+#[cfg(any(unix, windows))]
+use crate::project_mutation::ProjectMutationOwnerV1;
 use crate::{
     management_effect::{ManagementEffectInspectOpenV1, ManagementEffectSnapshotV1},
     project_mutation::{ProjectActivityLeaseV1, ProjectMutationLeaseV1, ProjectReadLeaseV1},
@@ -51,7 +51,7 @@ impl C10CompositeBlockerV1 {
     }
 
     /// Informational snapshot only. Open existing locks without initialization.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn inspect_readonly(
         project: &Path,
         state: &Path,
@@ -65,7 +65,7 @@ impl C10CompositeBlockerV1 {
         Self::inspect_with_activity(project, state, &activity)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn inspect_readonly(
         _project: &Path,
         _state: &Path,
@@ -120,7 +120,7 @@ impl C10CompositeBlockerV1 {
         Ok(blocker)
     }
 
-    #[cfg(not(any(unix, all(test, windows))))]
+    #[cfg(not(any(unix, windows)))]
     fn inspect(
         _project: &Path,
         _state: &Path,
@@ -129,14 +129,15 @@ impl C10CompositeBlockerV1 {
         Err(C10CompositeErrorV1::Invalid)
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     fn inspect(
         project: &Path,
         state: &Path,
         lease: ProjectReadLeaseV1<'_>,
     ) -> Result<Option<ManagementEffectSnapshotV1>> {
         use polaris_auth::protection::{WindowsFamilyDirectory, WindowsPinnedDirectory};
-        lease.mutation().map_err(windows_invalid)?;
+        crate::windows_fs::verify_store_entry(state).map_err(windows_invalid)?;
+        lease.verify(state).map_err(windows_invalid)?;
         let project_pin =
             WindowsPinnedDirectory::open_existing(project).map_err(windows_invalid)?;
         let project = std::fs::canonicalize(project).map_err(windows_invalid)?;
@@ -199,12 +200,12 @@ impl C10CompositeBlockerV1 {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 fn windows_invalid<E>(_: E) -> C10CompositeErrorV1 {
     C10CompositeErrorV1::Invalid
 }
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 fn windows_require_absent(state: &polaris_auth::protection::WindowsFamilyDirectory) -> Result<()> {
     // Direct native lookup also closes case-folding and file-vs-directory aliases.
     for name in ["sync", "apply-intents-v1"] {

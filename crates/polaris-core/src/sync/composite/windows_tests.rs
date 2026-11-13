@@ -128,7 +128,7 @@ fn windows_composite_native_absence_and_terminal_generic_admission() {
 }
 
 #[test]
-fn windows_composite_native_wrong_project_state_and_activity_refuse() {
+fn windows_composite_native_wrong_project_state_refuse_and_activity_inspects() {
     let fixture = NativeFixture::new("binding");
     let lease = fixture.owner.try_mutation().unwrap();
     let other = fixture.project.parent().unwrap().join("other-project");
@@ -143,7 +143,8 @@ fn windows_composite_native_wrong_project_state_and_activity_refuse() {
     let activity = fixture.owner.try_activity().unwrap();
     assert!(
         C10CompositeBlockerV1::inspect_with_activity(&fixture.project, &fixture.state, &activity)
-            .is_err()
+            .unwrap()
+            .is_none()
     );
     assert!(
         inspect_c10_pairs(

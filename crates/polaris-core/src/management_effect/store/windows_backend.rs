@@ -1,6 +1,7 @@
 //! Qualified Windows I/O for the existing management journal algorithms.
 
 use super::*;
+use crate::project_mutation::ProjectReadLeaseV1;
 use polaris_auth::{
     AuthError,
     protection::{
@@ -346,7 +347,7 @@ impl ManagementEffectStoreV1 {
         Self::windows_open(
             &state,
             scope,
-            lease,
+            ProjectReadLeaseV1::Mutation(lease),
             ManagementEffectLimitsV1::default(),
             true,
             Some(project_pin),
@@ -364,13 +365,21 @@ impl ManagementEffectStoreV1 {
         if lease.store_root() != expected {
             return Err(ManagementEffectStoreError::WrongProjectLease);
         }
-        Self::windows_open(state, scope, lease, limits, true, None, None)?
-            .ok_or(ManagementEffectStoreError::InvalidStore)
+        Self::windows_open(
+            state,
+            scope,
+            ProjectReadLeaseV1::Mutation(lease),
+            limits,
+            true,
+            None,
+            None,
+        )?
+        .ok_or(ManagementEffectStoreError::InvalidStore)
     }
     fn windows_open(
         state: &Path,
         scope: ManagementEffectHashV1,
-        lease: &ProjectMutationLeaseV1,
+        lease: ProjectReadLeaseV1<'_>,
         limits: ManagementEffectLimitsV1,
         create: bool,
         project: Option<WindowsPinnedDirectory>,
@@ -378,7 +387,12 @@ impl ManagementEffectStoreV1 {
     ) -> Result<Option<Self>> {
         crate::windows_fs::verify_store_entry(state)?;
         validate_limits(limits)?;
-        crate::project_mutation::ProjectReadLeaseV1::Mutation(lease)
+        if create {
+            lease
+                .mutation()
+                .map_err(|_| ManagementEffectStoreError::WrongProjectLease)?;
+        }
+        lease
             .verify(state)
             .map_err(|_| ManagementEffectStoreError::WrongProjectLease)?;
         let state_pin = Arc::new(WindowsFamilyDirectory::open_existing(state).map_err(error)?);
@@ -424,6 +438,9 @@ impl ManagementEffectStoreV1 {
             })),
         };
         if create {
+            let lease = lease
+                .mutation()
+                .map_err(|_| ManagementEffectStoreError::WrongProjectLease)?;
             let _owner = store.lock_owner()?;
             inventory(store.windows()?.root.clone(), limits)?;
             store.repair_torn_tail(lease)?;
@@ -453,9 +470,6 @@ impl ManagementEffectStoreV1 {
         state: &Path,
         lease: crate::project_mutation::ProjectReadLeaseV1<'_>,
     ) -> Result<ManagementEffectInspectOpenV1> {
-        let lease = lease
-            .mutation()
-            .map_err(|_| ManagementEffectStoreError::WrongProjectLease)?;
         Self::inspect_windows_history(
             project,
             state,
@@ -467,7 +481,7 @@ impl ManagementEffectStoreV1 {
     fn inspect_windows_history(
         project: &Path,
         state: &Path,
-        lease: &ProjectMutationLeaseV1,
+        lease: ProjectReadLeaseV1<'_>,
         limits: ManagementEffectLimitsV1,
         recovery_request: Option<PrepareManagementEffectV1>,
     ) -> Result<ManagementEffectInspectOpenV1> {
@@ -698,7 +712,7 @@ impl JoinedManagementEffectRecoveryV1 {
             ManagementEffectStoreV1::inspect_windows_history(
                 project,
                 state,
-                lease,
+                ProjectReadLeaseV1::Mutation(lease),
                 limits,
                 Some(expected),
             )?
