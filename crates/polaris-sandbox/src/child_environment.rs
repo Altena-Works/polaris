@@ -23,6 +23,7 @@ const ALLOWED: &[&str] = &[
     "TERM",
 ];
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn is_runtime_variable(name: &str) -> bool {
     ALLOWED.contains(&name)
         || [

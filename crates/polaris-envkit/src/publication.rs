@@ -1,15 +1,16 @@
 //! Frozen postimages and create-only publication. The host retains the project
 //! lease and has reaped every writer before invoking these operations.
-use crate::{
-    Error,
-    definition::{Limits, relative},
-};
+use crate::Error;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use crate::definition::Limits;
+#[cfg(target_os = "macos")]
+use crate::definition::relative;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    fs::{self, File},
-    path::Path,
-};
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use std::fs;
+#[cfg(target_os = "macos")]
+use std::{fs::File, path::Path};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -164,7 +165,9 @@ pub fn create_only(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     #[test]
     fn changed_bytes_and_escaping_links_do_not_match_a_frozen_inventory() {
         let root = tempfile::tempdir().unwrap();

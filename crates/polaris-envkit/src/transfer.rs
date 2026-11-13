@@ -1,7 +1,11 @@
 //! Plan-scoped, credential-free host transfers. The effect owner must persist
 //! Started before calling this module and keep its lease until completion.
-use crate::{Artifact, Error};
+#[cfg(unix)]
+use crate::Artifact;
+use crate::Error;
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -20,6 +24,7 @@ pub enum TransferError {
     Transport(#[from] polaris_http::artifact::Error),
 }
 
+#[cfg(unix)]
 pub(crate) async fn fetch_one(
     artifact: &Artifact,
     redirects: &[String],
@@ -69,6 +74,7 @@ pub(crate) async fn fetch_one(
     Ok(destination)
 }
 
+#[cfg(unix)]
 fn verify_cached(path: &Path, artifact: &Artifact) -> Result<(), TransferError> {
     let metadata = fs::symlink_metadata(path).map_err(|_| TransferError::Cache)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() != artifact.bytes

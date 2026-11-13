@@ -863,11 +863,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("real.txt"), "old").unwrap();
         fs::create_dir_all(dir.path().join(".polaris/skills")).unwrap();
-        std::os::unix::fs::symlink(dir.path().join("real.txt"), dir.path().join("link.txt"))
-            .unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("real.txt"), dir.path().join("link.txt"))
+                .unwrap();
+        }
         let root = dir.path().canonicalize().unwrap();
         assert!(validate_update_path(&root, "real.txt").is_ok());
-        assert!(validate_update_path(&root, "link.txt").is_err());
+        #[cfg(unix)]
+        {
+            assert!(validate_update_path(&root, "link.txt").is_err());
+        }
         let invalid = Case {
             id: "x".into(),
             skill_count: 2,

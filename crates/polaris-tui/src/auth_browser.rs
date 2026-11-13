@@ -181,11 +181,50 @@ pub(crate) async fn callback(
     }
 }
 
+fn cancel_key(key: ratatui::crossterm::event::KeyEvent) -> bool {
+    use ratatui::crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    key.kind != KeyEventKind::Release
+        && (key.code == KeyCode::Esc
+            || (matches!(key.code, KeyCode::Char('c' | 'C'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)))
+}
+
+pub(super) async fn browser_cancel_with(
+    mut read: impl FnMut() -> std::io::Result<Option<ratatui::crossterm::event::KeyEvent>>,
+) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        #[cfg(target_os = "linux")]
+        if crate::signal::pending_linux_process_shutdown().is_some() {
+            return;
+        }
+        match read() {
+            Ok(Some(key)) if cancel_key(key) => return,
+            Err(_) => return,
+            _ => {}
+        }
+    }
+}
+
+pub(crate) async fn browser_cancel() {
+    use ratatui::crossterm::event::{self, Event};
+    browser_cancel_with(|| {
+        if !event::poll(Duration::ZERO)? {
+            return Ok(None);
+        }
+        Ok(match crate::terminal::read_event()? {
+            Event::Key(key) => Some(key),
+            _ => None,
+        })
+    })
+    .await
+}
+
 /// The callback UI owns input until it receives a code. Existing cancellation
 /// then remains active throughout token exchange and storage.
 pub(crate) async fn cancel_after_callback(ready: tokio::sync::oneshot::Receiver<()>) {
     let _ = ready.await;
-    crate::account::browser_cancel().await;
+    browser_cancel().await;
 }
 
 #[cfg(test)]
@@ -205,6 +244,29 @@ mod tests {
         backend::TestBackend,
         crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind},
     };
+    use std::collections::VecDeque;
+
+    #[tokio::test]
+    async fn browser_wait_cancels_on_escape_and_control_c_key_events() {
+        use ratatui::crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
+        for key in [
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            let mut keys = VecDeque::from([
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+                KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Release),
+                key,
+            ]);
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                browser_cancel_with(|| Ok(keys.pop_front())),
+            )
+            .await
+            .expect("the real cancellation future must observe the cancel key");
+            assert!(keys.is_empty(), "ordinary and release keys must not cancel");
+        }
+    }
 
     #[test]
     fn modified_click_opens_once_on_release_and_plain_click_does_not_open() {

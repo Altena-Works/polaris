@@ -1,12 +1,17 @@
 //! Shared schema-2 transfer capability. The management owner persists Started
 //! before obtaining this capability and retains its project lease throughout.
+#[cfg(unix)]
 use crate::{
-    Artifact, Error,
+    Artifact,
+    transfer::{TransferError, fetch_one},
+};
+use crate::{
+    Error,
     adapter::{self, ResolvedPlan, Snapshot},
     definition::Definition,
     plan::TargetIdentity,
-    transfer::{TransferError, fetch_one},
 };
+#[cfg(unix)]
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -18,6 +23,7 @@ pub struct Acquisition {
     index: usize,
     plan_sha256: String,
     private_root: TargetIdentity,
+    #[cfg(unix)]
     artifacts: Vec<Artifact>,
     redirects: Vec<String>,
 }
@@ -35,7 +41,7 @@ impl Acquisition {
             return Err(Error::StalePlan);
         }
         let candidate_index = plan.candidates.first().ok_or(Error::StalePlan)?.index;
-        let tuple = definition
+        let _tuple = definition
             .candidates
             .get(candidate_index)
             .ok_or(Error::StalePlan)?;
@@ -43,7 +49,8 @@ impl Acquisition {
             index: candidate_index,
             plan_sha256: digest,
             private_root: fresh.private_root.clone(),
-            artifacts: tuple.artifacts.values().cloned().collect(),
+            #[cfg(unix)]
+            artifacts: _tuple.artifacts.values().cloned().collect(),
             redirects: definition.redirect_origins.clone(),
         })
     }
@@ -115,6 +122,7 @@ impl Acquisition {
             index: next.index,
             plan_sha256: self.plan_sha256.clone(),
             private_root: self.private_root.clone(),
+            #[cfg(unix)]
             artifacts: after.artifacts.values().cloned().collect(),
             redirects: self.redirects.clone(),
         }))
@@ -171,6 +179,7 @@ fn private_directory(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
     #[cfg(unix)]
     #[test]

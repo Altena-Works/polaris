@@ -297,7 +297,7 @@ impl RequestMetric {
             .transpose()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     fn new(path: &Path, body: &Value) -> Result<Self, ProviderError> {
         // Existing metrics-only tests do not model a provider profile. Keep
         // that local fixture path explicit; live attempts always use

@@ -8,7 +8,9 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::SandboxError;
 use crate::confine::Outcome;
@@ -17,6 +19,7 @@ use crate::policy::{SandboxMode, SandboxPolicy};
 const SOCKET_ENV: &str = "POLARIS_SANDBOX_BROKER";
 const TOKEN_ENV: &str = "POLARIS_SANDBOX_BROKER_TOKEN";
 const REQUEST_LIMIT: usize = 1024 * 1024;
+#[cfg(unix)]
 const RESPONSE_LIMIT: usize = 3 * 1024 * 1024;
 
 #[cfg(unix)]
@@ -24,6 +27,7 @@ const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 #[derive(Debug, Clone)]
 pub(crate) struct BrokerConfig {
+    #[cfg(unix)]
     socket_path: PathBuf,
     token: String,
 }
@@ -84,7 +88,11 @@ fn parse_config(
         return Err(protocol_error("sandbox broker configuration is invalid"));
     }
 
-    Ok(BrokerConfig { socket_path, token })
+    Ok(BrokerConfig {
+        #[cfg(unix)]
+        socket_path,
+        token,
+    })
 }
 
 fn valid_socket_path(path: &Path, home: &Path) -> bool {
@@ -139,6 +147,7 @@ struct Request<'a> {
     stdin: Option<&'a str>,
 }
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 struct Response {
     version: u8,
@@ -147,6 +156,7 @@ struct Response {
     outcome: Option<ResponseOutcome>,
 }
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 struct ResponseOutcome {
     status: i32,

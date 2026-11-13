@@ -1,19 +1,27 @@
 //! The common bounded runner. Hosts own consent, the project lease and C43;
 //! this runner never starts a nested Polaris session or asks a model for steps.
 use crate::{
-    Error, Stage,
-    acquisition::Acquisition,
-    adapter::{self, Operation, RecipeId, ResolvedPlan, Snapshot},
-    definition::Definition,
-    invocation::Layout,
-    journal::Journal,
+    Error,
+    adapter::{ResolvedPlan, Snapshot},
     process::{ProcessOwner, ProcessReceipt},
     publication::{self, Inventory},
 };
+#[cfg(target_os = "macos")]
+use crate::{
+    Stage,
+    acquisition::Acquisition,
+    adapter::{self, Operation, RecipeId},
+    definition::Definition,
+    invocation::Layout,
+    journal::Journal,
+};
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs::{self, File},
     io::Write,
     path::Path,
@@ -59,6 +67,7 @@ pub struct Receipt {
 #[derive(Default)]
 pub struct Runner {
     processes: ProcessOwner,
+    #[cfg(target_os = "macos")]
     process_count: u32,
 }
 

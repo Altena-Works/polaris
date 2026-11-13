@@ -62,7 +62,7 @@ pub const PROFILES: &[UsageProfile] = &[UsageProfile {
 
 /// The HTTP path is exercised only through this profile until a real account
 /// verifies a shipped one.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) static VERIFIED_FOR_TESTS: UsageProfile = UsageProfile {
     id: "test-verified",
     endpoint: UsageEndpoint::ChatGpt,

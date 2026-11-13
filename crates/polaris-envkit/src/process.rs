@@ -1,8 +1,12 @@
 //! Offline compiled recipe execution on an existing controlled-process owner. Call on the
 //! host worker, never on the TUI event thread or a disposable model future.
-use polaris_sandbox::{ControlledEnd, PendingCleanup, SandboxMode, SandboxPolicy};
+use polaris_sandbox::PendingCleanup;
+#[cfg(unix)]
+use polaris_sandbox::{ControlledEnd, SandboxMode, SandboxPolicy};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::{
     fs,
     path::Path,
@@ -212,7 +216,7 @@ impl ProcessOwner {
         while index < self.pending.len() {
             match self.pending[index].try_stop_and_reap() {
                 Ok(Some(_)) => {
-                    drop(self.pending.swap_remove(index));
+                    let _ = self.pending.swap_remove(index);
                 }
                 Ok(None) => {
                     index += 1;
@@ -303,6 +307,7 @@ impl ProcessOwner {
     }
 }
 
+#[cfg(unix)]
 fn matches_success(success: &crate::recipes::Success, stdout: &str) -> bool {
     match success {
         crate::recipes::Success::ExitZero => true,

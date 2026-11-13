@@ -1,15 +1,24 @@
 //! Bounded extraction into a fresh private staging directory. Never use tar's
 //! general unpack: reject special files, hard links, traversal and duplicates;
 //! install permitted relative symlinks only after every regular write closes.
+#[cfg(unix)]
 use crate::{Artifact, ExecutionContract};
+#[cfg(unix)]
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+#[cfg(any(unix, test))]
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs,
+    path::{Component, Path},
+};
+#[cfg(unix)]
+use std::{
+    fs::{File, OpenOptions},
     io::{Read, Write},
-    path::{Component, Path, PathBuf},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -30,6 +39,7 @@ pub struct FileImage {
     pub symlink: Option<String>,
 }
 
+#[cfg(any(unix, test))]
 fn safe_relative(path: &Path) -> bool {
     !path.as_os_str().is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)))
 }
@@ -192,6 +202,7 @@ pub fn extract_gzip(
     Ok(images)
 }
 
+#[cfg(any(unix, test))]
 fn validate_link_chain(
     start: &Path,
     links: &BTreeMap<PathBuf, PathBuf>,
@@ -285,6 +296,7 @@ pub fn extract_component(
     Ok(ComponentImage { directory, files })
 }
 
+#[cfg(any(unix, test))]
 fn resolve_link(parent: &Path, link: &Path) -> Result<PathBuf, ArchiveError> {
     let mut path = parent.to_owned();
     for component in link.components() {

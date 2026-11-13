@@ -3,11 +3,9 @@
 use crate::{Error, Stage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Write},
-    path::Path,
-};
+use std::{fs::File, io::Write};
+#[cfg(unix)]
+use std::{fs::OpenOptions, io::Read, path::Path};
 
 const MAX_BYTES: u64 = 1024 * 1024;
 
