@@ -14,11 +14,51 @@ use std::{
 /// Marker directories. The nearest one wins.
 const MARKERS: &[&str] = &[".git", ".polaris"];
 
+#[cfg(not(windows))]
 pub fn resolve_root(start: &Path) -> PathBuf {
     resolve_root_below(
         start,
         std::env::var_os("HOME").map(PathBuf::from).as_deref(),
     )
+}
+
+#[cfg(windows)]
+pub fn resolve_root(start: &Path) -> PathBuf {
+    resolve_windows_root(start, polaris_tools::account_home::trusted_user_home())
+}
+
+#[cfg(windows)]
+fn resolve_windows_root(
+    start: &Path,
+    home: Result<PathBuf, polaris_tools::account_home::TrustedHomeError>,
+) -> PathBuf {
+    match home {
+        Ok(home) => resolve_root_below(start, Some(&home)),
+        // Without the OS boundary, never broaden cwd to an ancestor marker.
+        Err(_) => start.canonicalize().unwrap_or_else(|_| start.to_path_buf()),
+    }
+}
+
+#[cfg(windows)]
+fn windows_paths_equal(left: &Path, right: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+    if left.as_os_str() == right.as_os_str() {
+        return true;
+    }
+    let left: Vec<u16> = left.as_os_str().encode_wide().collect();
+    let right: Vec<u16> = right.as_os_str().encode_wide().collect();
+    let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
+    else {
+        return false;
+    };
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    // Compare UTF-16 ordinally, without lossy Unicode conversion or locale rules.
+    unsafe {
+        CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) == CSTR_EQUAL
+    }
 }
 
 /// The walk, with the home directory passed in so a test can name one.
@@ -47,7 +87,13 @@ pub(crate) fn resolve_root_below(start: &Path, home: Option<&Path>) -> PathBuf {
         // case this exists to stop. Nothing above home is a project root
         // either: a marker in `/Users` would otherwise capture every
         // account on the machine.
-        if home.as_deref() == Some(cursor) {
+        #[cfg(not(windows))]
+        let at_home = home.as_deref() == Some(cursor);
+        #[cfg(windows)]
+        let at_home = home
+            .as_deref()
+            .is_some_and(|home| windows_paths_equal(home, cursor));
+        if at_home {
             return canonical;
         }
         if MARKERS.iter().any(|m| cursor.join(m).exists()) {
@@ -91,6 +137,14 @@ fn storage_root(data_dir: Option<&OsStr>, home: Option<&OsStr>) -> std::io::Resu
         )),
         Some(data_dir) => {
             let root = PathBuf::from(data_dir);
+            #[cfg(windows)]
+            polaris_auth::protection::validate_windows_absolute_path(&root).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "POLARIS_DATA_DIR must name an unaliased absolute drive path",
+                )
+            })?;
+            #[cfg(not(windows))]
             if !root.is_absolute() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -113,10 +167,143 @@ fn storage_root(data_dir: Option<&OsStr>, home: Option<&OsStr>) -> std::io::Resu
 #[cfg(test)]
 pub(crate) static DATA_DIR_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(not(windows))]
 pub(crate) fn storage_root_from_env() -> std::io::Result<PathBuf> {
     let data_dir = std::env::var_os("POLARIS_DATA_DIR");
     let home = std::env::var_os("HOME");
     storage_root(data_dir.as_deref(), home.as_deref())
+}
+
+#[cfg(windows)]
+pub(crate) fn storage_root_from_env() -> std::io::Result<PathBuf> {
+    windows_storage_root(
+        std::env::var_os("POLARIS_DATA_DIR").as_deref(),
+        polaris_tools::account_home::trusted_user_home,
+    )
+}
+
+#[cfg(windows)]
+fn windows_storage_root(
+    data_dir: Option<&OsStr>,
+    lookup: impl FnOnce() -> Result<PathBuf, polaris_tools::account_home::TrustedHomeError>,
+) -> std::io::Result<PathBuf> {
+    if data_dir.is_some() {
+        return storage_root(data_dir, None);
+    }
+    let home = lookup().map_err(std::io::Error::other)?;
+    storage_root(None, Some(home.as_os_str()))
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn windows_m1_fixture() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("m1-core-");
+    match std::env::var_os("POLARIS_WINDOWS_TEST_ROOT") {
+        Some(root) => builder.tempdir_in(root),
+        None => builder.tempdir(),
+    }
+    .unwrap()
+}
+
+#[cfg(all(test, windows))]
+mod windows_m1_tests {
+    use super::*;
+
+    #[test]
+    fn windows_m1_home_marker_never_captures_a_child_project() {
+        let fixture = windows_m1_fixture();
+        let home = fixture.path().join("home");
+        let child = home.join("child");
+        std::fs::create_dir_all(home.join(".polaris")).unwrap();
+        std::fs::create_dir(&child).unwrap();
+        assert_eq!(
+            resolve_windows_root(&child, Ok(home)),
+            child.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn windows_m1_failed_home_lookup_never_adopts_an_ancestor_marker() {
+        let fixture = windows_m1_fixture();
+        let child = fixture.path().join("child");
+        std::fs::create_dir(fixture.path().join(".git")).unwrap();
+        std::fs::create_dir(&child).unwrap();
+        assert_eq!(
+            resolve_windows_root(
+                &child,
+                Err(polaris_tools::account_home::TrustedHomeError::Lookup)
+            ),
+            child.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn windows_m1_home_comparison_is_ordinal_and_case_insensitive() {
+        assert!(windows_paths_equal(
+            Path::new(r"C:\Users\日本語"),
+            Path::new(r"c:\USERS\日本語")
+        ));
+        assert!(!windows_paths_equal(
+            Path::new(r"C:\Users\a"),
+            Path::new(r"C:\Users\ab")
+        ));
+    }
+
+    #[test]
+    fn windows_m1_data_root_rejects_namespaces_and_alias_components() {
+        for value in [r"D:\state", r"C:\with space\日本語"] {
+            assert_eq!(
+                storage_root(Some(OsStr::new(value)), None).unwrap(),
+                PathBuf::from(value)
+            );
+        }
+        for value in [
+            "",
+            "relative",
+            r"C:relative",
+            r"\\server\share",
+            r"\\?\C:\state",
+            r"\\.\C:\state",
+            r"C:\a:stream",
+            r"C:\a.",
+            r"C:\NUL",
+            r"C:\..\state",
+        ] {
+            assert!(
+                storage_root(Some(OsStr::new(value)), None).is_err(),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_m1_default_state_uses_trusted_home_and_override_does_not_read_home() {
+        let fixture = windows_m1_fixture();
+        let home = fixture.path().canonicalize().unwrap();
+        assert_eq!(
+            windows_storage_root(None, || Ok(home.clone())).unwrap(),
+            home.join(".polaris")
+        );
+        let explicit = fixture.path().join("explicit");
+        let text = explicit
+            .to_str()
+            .unwrap()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(explicit.to_str().unwrap());
+        assert_eq!(
+            windows_storage_root(Some(OsStr::new(text)), || panic!(
+                "home lookup must not run for explicit state root"
+            ))
+            .unwrap(),
+            PathBuf::from(text)
+        );
+        assert!(
+            windows_storage_root(None, || Err(
+                polaris_tools::account_home::TrustedHomeError::Lookup
+            ))
+            .is_err()
+        );
+    }
 }
 
 fn state_dir_at(storage_root: &Path, cwd: &Path) -> std::io::Result<PathBuf> {

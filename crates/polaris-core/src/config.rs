@@ -840,6 +840,9 @@ struct RawSpawn {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[cfg(windows)]
+    #[error("OS account home lookup or validation failed")]
+    TrustedHomeUnavailable,
     #[error("[decision.system_one] may only be set in user configuration")]
     UserOnlySystemOne,
     #[error(
@@ -1282,6 +1285,7 @@ pub fn try_load_answer_finalizer_with_managed_from(
 
 /// Resolves the installer-managed resource pins, then the user and project
 /// configs. Explicit user configuration remains authoritative.
+#[cfg(not(windows))]
 pub fn load(project_root: &Path) -> Result<Config, ConfigError> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let managed = home
@@ -1292,6 +1296,57 @@ pub fn load(project_root: &Path) -> Result<Config, ConfigError> {
         .map(|h| h.join(".polaris").join("config.toml"));
     let project = project_root.join(".polaris").join("config.toml");
     try_load_layers(&[managed.as_deref(), global.as_deref(), Some(&project)])
+}
+
+#[cfg(windows)]
+pub fn load(project_root: &Path) -> Result<Config, ConfigError> {
+    load_windows_with_home(project_root, polaris_tools::account_home::trusted_user_home)
+}
+
+#[cfg(windows)]
+fn load_windows_with_home(
+    project_root: &Path,
+    lookup: impl FnOnce() -> Result<PathBuf, polaris_tools::account_home::TrustedHomeError>,
+) -> Result<Config, ConfigError> {
+    let home = lookup().map_err(|_| ConfigError::TrustedHomeUnavailable)?;
+    let managed = home.join(".polaris").join("managed-resources.toml");
+    let global = home.join(".polaris").join("config.toml");
+    let project = project_root.join(".polaris").join("config.toml");
+    try_load_layers(&[Some(&managed), Some(&global), Some(&project)])
+}
+
+#[cfg(all(test, windows))]
+mod windows_m1_tests {
+    use super::*;
+
+    #[test]
+    fn windows_m1_configuration_uses_the_supplied_os_home() {
+        let fixture = crate::project::windows_m1_fixture();
+        let home = fixture.path().join("home");
+        let project = fixture.path().join("project");
+        std::fs::create_dir_all(home.join(".polaris")).unwrap();
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(
+            home.join(".polaris/config.toml"),
+            "[presentation]\nlanguage = 'ja'\n",
+        )
+        .unwrap();
+        let config = load_windows_with_home(&project, || Ok(home)).unwrap();
+        assert_eq!(config.presentation.language, PresentationLanguage::Ja);
+    }
+
+    #[test]
+    fn windows_m1_configuration_fails_before_reading_when_home_lookup_fails() {
+        let fixture = crate::project::windows_m1_fixture();
+        let missing = fixture.path().join("missing-project");
+        assert!(matches!(
+            load_windows_with_home(&missing, || Err(
+                polaris_tools::account_home::TrustedHomeError::Lookup
+            )),
+            Err(ConfigError::TrustedHomeUnavailable)
+        ));
+        assert!(!missing.exists());
+    }
 }
 
 #[cfg(test)]

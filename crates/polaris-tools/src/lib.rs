@@ -2,6 +2,9 @@
 
 #[cfg(unix)]
 pub mod account_home;
+#[cfg(windows)]
+#[path = "account_home/windows.rs"]
+pub mod account_home;
 pub mod bash;
 pub mod edit;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

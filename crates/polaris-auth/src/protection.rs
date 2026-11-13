@@ -20,6 +20,17 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use crate::AuthError;
 
 #[cfg(windows)]
+#[path = "protection/windows_home.rs"]
+mod windows_home;
+#[cfg(windows)]
+pub use windows::validate_component as validate_windows_component;
+#[cfg(windows)]
+pub use windows_home::{
+    WindowsHomeError, trusted_user_home as trusted_windows_user_home,
+    validate_absolute_path as validate_windows_absolute_path,
+};
+
+#[cfg(windows)]
 pub use windows::{
     WindowsFamilyDirectory, WindowsFamilyEntry, WindowsFamilyFile, WindowsFamilyMetadata,
 };
@@ -169,12 +180,24 @@ mod windows {
         {
             return Err(AuthError::Protection);
         }
-        let stem = text.split('.').next().unwrap_or("").to_ascii_uppercase();
-        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || (stem.len() == 4
-                && (stem.starts_with("COM") || stem.starts_with("LPT"))
-                && matches!(stem.as_bytes()[3], b'1'..=b'9'))
-        {
+        let stem = text
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        let numbered_device = stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"));
+        if matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || numbered_device.is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        }) {
             return Err(AuthError::Protection);
         }
         let result = wide(value)?;
@@ -182,6 +205,12 @@ mod windows {
             return Err(AuthError::Protection);
         }
         Ok(result)
+    }
+
+    /// Checks one component using the same rules as pinned native I/O. This
+    /// does not resolve a full path or expand DOS short names.
+    pub fn validate_component(value: &OsStr) -> Result<(), AuthError> {
+        component(value).map(|_| ())
     }
 
     fn relative(
@@ -467,7 +496,7 @@ mod windows {
                     } else {
                         DIRECTORY_ACCESS
                     };
-                    pin = pin.from_child(relative(
+                    pin = pin.pin_child(relative(
                         &pin,
                         OsStr::new(name),
                         true,
@@ -507,7 +536,7 @@ mod windows {
             Ok(())
         }
 
-        fn from_child(&self, handle: OwnedHandle) -> Result<Self, AuthError> {
+        fn pin_child(&self, handle: OwnedHandle) -> Result<Self, AuthError> {
             let id = identity(handle.as_raw_handle(), true)?;
             let guid = final_guid(handle.as_raw_handle())?;
             if !id.same_volume(self.identity()) || guid != self.0.volume_guid {
@@ -524,7 +553,7 @@ mod windows {
         }
 
         pub fn child(&self, name: &OsStr) -> Result<Self, AuthError> {
-            self.from_child(relative(
+            self.pin_child(relative(
                 self,
                 name,
                 true,
@@ -689,7 +718,7 @@ mod windows {
         for _ in 0..count {
             let head = bytes.get(offset..offset + 8).ok_or(AuthError::Protection)?;
             let len = u16::from_le_bytes([head[2], head[3]]) as usize;
-            if head[0] != 0 || head[1] != 0 || len < 16 || len % 4 != 0 {
+            if head[0] != 0 || head[1] != 0 || len < 16 || !len.is_multiple_of(4) {
                 return Err(AuthError::Protection);
             }
             let ace = bytes
@@ -806,7 +835,7 @@ mod windows {
                 PRIVATE_DIRECTORY_ACCESS,
                 descriptor.0,
             )?;
-            let directory = parent.from_child(handle)?;
+            let directory = parent.pin_child(handle)?;
             let result = Self { directory, user };
             result.revalidate()?;
             Ok(result)
@@ -1423,7 +1452,7 @@ mod windows {
                     null_mut(),
                 )?;
                 WindowsPrivateRoot {
-                    directory: self.guard.root.directory.from_child(handle)?,
+                    directory: self.guard.root.directory.pin_child(handle)?,
                     user: self.guard.root.user.clone(),
                 }
             };
@@ -1557,7 +1586,7 @@ mod windows {
                 let mut offset = 0usize;
                 loop {
                     let header = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
-                    if offset % 8 != 0
+                    if !offset.is_multiple_of(8)
                         || offset
                             .checked_add(header)
                             .is_none_or(|end| end > bytes.len())
@@ -1573,11 +1602,11 @@ mod windows {
                         .ok_or(AuthError::Protection)?;
                     let next = info.NextEntryOffset as usize;
                     if length == 0
-                        || length % 2 != 0
+                        || !length.is_multiple_of(2)
                         || length > 510
                         || end > bytes.len()
                         || (next != 0
-                            && (next % 8 != 0
+                            && (!next.is_multiple_of(8)
                                 || next < header + length
                                 || offset + next >= bytes.len()))
                     {
@@ -1833,7 +1862,7 @@ mod windows {
             let mut names = Vec::new();
             for index in 0..2 {
                 let prefix = std::mem::offset_of!(Link, name);
-                if offset % 8 != 0 || offset + prefix > length {
+                if !offset.is_multiple_of(8) || offset + prefix > length {
                     return Err(AuthError::Protection);
                 }
                 let entry = unsafe { &*buffer.as_ptr().cast::<u8>().add(offset).cast::<Link>() };
@@ -1860,7 +1889,7 @@ mod windows {
                 names.push(OsString::from(name));
                 if index == 0 {
                     let next = entry.next as usize;
-                    if next % 8 != 0 || next < prefix + bytes {
+                    if !next.is_multiple_of(8) || next < prefix + bytes {
                         return Err(AuthError::Protection);
                     }
                     offset = offset.checked_add(next).ok_or(AuthError::Protection)?;
@@ -2995,6 +3024,61 @@ impl Registry {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+
+    #[test]
+    fn windows_m1_component_names_preserve_ordinary_names_and_reject_device_aliases() {
+        use std::ffi::{OsStr, OsString};
+        use std::os::windows::ffi::OsStringExt;
+        for name in [
+            "ordinary",
+            "with space",
+            "日本語",
+            "COM10",
+            "console.txt",
+            "normal~name",
+        ] {
+            assert!(
+                validate_windows_component(OsStr::new(name)).is_ok(),
+                "{name}"
+            );
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "a:stream",
+            "a.",
+            "a ",
+            "a\0b",
+            "CON",
+            "prn.txt",
+            "AUX",
+            "nul.log",
+            "NUL .txt",
+            "CONIN$",
+            "conout$.txt",
+            "COM1",
+            "com9.txt",
+            "LPT1",
+            "lpt9.log",
+            "COM¹",
+            "COM².txt",
+            "COM³",
+            "LPT¹.log",
+            "LPT²",
+            "LPT³",
+            "a?b",
+            "a*b",
+        ] {
+            assert!(
+                validate_windows_component(OsStr::new(name)).is_err(),
+                "{name:?}"
+            );
+        }
+        assert!(validate_windows_component(&OsString::from_wide(&[0xd800])).is_err());
+    }
 
     #[test]
     fn windows_auth_unavailable_protection_never_invokes_readers() {
