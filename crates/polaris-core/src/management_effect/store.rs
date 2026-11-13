@@ -2,33 +2,34 @@
 
 use super::*;
 use crate::project_mutation::{ProjectActivityLeaseV1, ProjectMutationLeaseV1};
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 #[path = "generation.rs"]
 pub(crate) mod generation;
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 use generation::ActiveGenerationV1;
 mod replay;
 use replay::JournalStateV1;
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 use replay::{JournalEnvelopeV1, JournalEventV1, UnsignedEnvelopeV1};
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 #[path = "store/windows_backend.rs"]
 mod windows_backend;
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 use windows_backend::PinnedManagementFileV1;
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 type ManagementDirectoryV1 = std::sync::Arc<polaris_auth::protection::WindowsFamilyDirectory>;
-#[cfg(not(all(test, windows)))]
+#[cfg(not(windows))]
 type ManagementDirectoryV1 = File;
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 type ManagementJournalFileV1 = polaris_auth::protection::WindowsFamilyFile;
-#[cfg(not(all(test, windows)))]
+#[cfg(not(windows))]
 type ManagementJournalFileV1 = File;
-#[cfg(all(test, windows))]
+#[cfg(not(windows))]
+use std::ffi::CString;
+#[cfg(windows)]
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::{
     collections::BTreeMap,
-    ffi::CString,
     fs::{self, File},
     path::{Path, PathBuf},
 };
@@ -43,7 +44,7 @@ use std::{
 };
 
 // Private capability: public project mutators continue to require EX leases.
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 #[derive(Clone, Copy)]
 enum JournalLeaseV1<'a> {
     Mutation(&'a ProjectMutationLeaseV1),
@@ -51,13 +52,13 @@ enum JournalLeaseV1<'a> {
     Environment(&'a ProjectActivityLeaseV1),
 }
 
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 const JOURNAL_VERSION: u32 = 1;
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 const STORE_NAME: &str = "management-effects-v1";
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 const JOURNAL_NAME: &str = "journal.v1.jsonl";
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 const OWNER_LOCK_NAME: &str = "owner.lock";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,7 +141,7 @@ pub struct ManagementEffectStoreV1 {
     expected_lease_root: PathBuf,
     project_scope: ManagementEffectHashV1,
     limits: ManagementEffectLimitsV1,
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     windows: Option<std::sync::Arc<windows_backend::WindowsStoreV1>>,
 }
 
@@ -169,7 +170,7 @@ pub enum ManagementEffectTailV1 {
     },
 }
 
-#[cfg(not(all(test, windows)))]
+#[cfg(not(windows))]
 #[derive(Debug)]
 struct PinnedManagementFileV1 {
     parent: File,
@@ -181,7 +182,7 @@ struct PinnedManagementFileV1 {
     migration_mount: MigrationMountV2,
 }
 
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 #[derive(Default)]
 struct MigrationInspectionV2 {
     enabled: bool,
@@ -207,7 +208,7 @@ pub struct ManagementEffectInspectV1 {
     migration_state_directory: Option<(File, fs::Metadata)>,
     migration_root_metadata: Option<fs::Metadata>,
     migration_directories: BTreeMap<String, (File, fs::Metadata)>,
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     windows_directories: BTreeMap<String, ManagementDirectoryV1>,
 }
 
@@ -690,7 +691,7 @@ impl ManagementEffectInspectV1 {
         self.complete_prefix_hash
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn latest_event_evidence(
         &self,
         operation_id: ManagementOperationIdV1,
@@ -714,7 +715,7 @@ impl ManagementEffectInspectV1 {
         self.event_evidence(operation_id, latest.evidence, &latest.event)
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn event_evidence(
         &self,
         operation_id: ManagementOperationIdV1,
@@ -734,7 +735,7 @@ impl ManagementEffectInspectV1 {
         Ok(Some(found.clone()))
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub(crate) fn verify_read_snapshot(&self) -> Result<(), ManagementEffectStoreError> {
         self.verify_pins()?;
         if self.tail != ManagementEffectTailV1::Complete {
@@ -1208,7 +1209,7 @@ impl ManagementEffectStoreV1 {
             },
         )
     }
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn inspect_inventory(
         mut store: Self,
         project_scope: Option<ManagementEffectHashV1>,
@@ -1332,7 +1333,7 @@ impl ManagementEffectStoreV1 {
             migration_state_directory,
             migration_root_metadata,
             migration_directories: inventory.migration_directories,
-            #[cfg(all(test, windows))]
+            #[cfg(windows)]
             windows_directories: inventory.windows_directories,
         };
         inspected.verify_pins()?;
@@ -1443,7 +1444,7 @@ impl ManagementEffectStoreV1 {
         &self.state_dir
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn capacity(&self) -> Result<ManagementEffectCapacityV1, ManagementEffectStoreError> {
         let _owner = self.lock_owner()?;
         let state = self.load()?;
@@ -1469,25 +1470,25 @@ impl ManagementEffectStoreV1 {
     }
 
     #[cfg(test)]
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub(crate) fn test_fail_seal_once_at(&self, point: u8) {
         generation::fail_seal_once_at(point);
     }
 
     #[cfg(test)]
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub(crate) fn test_reset_file_sequence_for_restart(&self) {
         generation::reset_file_sequence_for_restart();
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn cursor(&self) -> Result<ManagementEffectCursorV1, ManagementEffectStoreError> {
         let _owner = self.lock_owner()?;
         let state = self.load()?;
         Ok(state.cursor())
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn effects(&self) -> Result<Vec<ManagementEffectSnapshotV1>, ManagementEffectStoreError> {
         let _owner = self.lock_owner()?;
         Ok(self.load()?.effects.into_values().collect())
@@ -1497,7 +1498,7 @@ impl ManagementEffectStoreV1 {
     /// in the active generation (generation + 1). The caller must retain the
     /// cursor and pass the last returned operation id as `after` for the next
     /// page. A rollover or append invalidates the cursor.
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn effects_page(
         &self,
         expected: ManagementEffectCursorV1,
@@ -1526,7 +1527,7 @@ impl ManagementEffectStoreV1 {
             .collect())
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn effect(
         &self,
         operation_id: ManagementOperationIdV1,
@@ -1538,7 +1539,7 @@ impl ManagementEffectStoreV1 {
         self.archived_effect(operation_id)
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn event_evidence(
         &self,
         operation_id: ManagementOperationIdV1,
@@ -1549,7 +1550,7 @@ impl ManagementEffectStoreV1 {
         self.event_evidence_unlocked(operation_id, expected_evidence, expected_event)
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn event_evidence_unlocked(
         &self,
         operation_id: ManagementOperationIdV1,
@@ -1576,7 +1577,7 @@ impl ManagementEffectStoreV1 {
         Ok(Some(verified.clone()))
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn latest_event_evidence(
         &self,
         operation_id: ManagementOperationIdV1,
@@ -1586,7 +1587,7 @@ impl ManagementEffectStoreV1 {
         self.latest_event_evidence_unlocked(operation_id, expected_snapshot)
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn latest_event_evidence_unlocked(
         &self,
         operation_id: ManagementOperationIdV1,
@@ -1624,7 +1625,7 @@ impl ManagementEffectStoreV1 {
         Ok(targeted)
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn latest_event_for_operation_unlocked(
         &self,
         operation_id: ManagementOperationIdV1,
@@ -1641,7 +1642,7 @@ impl ManagementEffectStoreV1 {
 
     /// Returns the oldest non-terminal effect. Callers must refuse new turns,
     /// retries and management operations while this returns a value.
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn blocker(
         &self,
     ) -> Result<Option<ManagementEffectSnapshotV1>, ManagementEffectStoreError> {
@@ -1656,7 +1657,7 @@ impl ManagementEffectStoreV1 {
 
     /// Re-acquires the capability needed to explicitly deny a preparation
     /// that survived a process restart. Other states return `None`.
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn prepared_effect(
         &self,
         operation_id: ManagementOperationIdV1,
@@ -1683,7 +1684,7 @@ impl ManagementEffectStoreV1 {
 
     /// Re-acquires only the reconciliation capability for an unresolved
     /// outcome. It cannot be used to restart the original side effect.
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn unknown_effect(
         &self,
         operation_id: ManagementOperationIdV1,
@@ -1707,7 +1708,7 @@ impl ManagementEffectStoreV1 {
         )
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn prepare(
         &self,
         lease: &ProjectMutationLeaseV1,
@@ -1719,7 +1720,7 @@ impl ManagementEffectStoreV1 {
 
     /// Plan-bound environment effects borrow the parent turn's activity lease.
     /// This does not broaden prepare_runtime or acquire a nested EX lease.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn prepare_environment_runtime(
         &self,
         lease: &ProjectActivityLeaseV1,
@@ -1729,7 +1730,7 @@ impl ManagementEffectStoreV1 {
         self.prepare_with_lease(JournalLeaseV1::Environment(lease), expected, request)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn start_environment_runtime(
         &self,
         lease: &ProjectActivityLeaseV1,
@@ -1738,7 +1739,7 @@ impl ManagementEffectStoreV1 {
         self.start_with_lease(JournalLeaseV1::Environment(lease), effect)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn deny_environment_runtime(
         &self,
         lease: &ProjectActivityLeaseV1,
@@ -1748,7 +1749,7 @@ impl ManagementEffectStoreV1 {
         self.deny_with_lease(JournalLeaseV1::Environment(lease), effect, reason)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn complete_environment_runtime(
         &self,
         lease: &ProjectActivityLeaseV1,
@@ -1760,7 +1761,7 @@ impl ManagementEffectStoreV1 {
         self.complete_from_started_or_replay(JournalLeaseV1::Environment(lease), effect, evidence)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn unknown_environment_runtime(
         &self,
         lease: &ProjectActivityLeaseV1,
@@ -1771,7 +1772,7 @@ impl ManagementEffectStoreV1 {
     }
 
     /// Restricts shared-activity journal writes to runtime-local session controls.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn prepare_runtime(
         &self,
         lease: &ProjectActivityLeaseV1,
@@ -1781,7 +1782,7 @@ impl ManagementEffectStoreV1 {
         self.prepare_with_lease(JournalLeaseV1::Runtime(lease), expected, request)
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn prepare_with_lease(
         &self,
         lease: JournalLeaseV1<'_>,
@@ -1866,7 +1867,7 @@ impl ManagementEffectStoreV1 {
         ))
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn deny(
         &self,
         lease: &ProjectMutationLeaseV1,
@@ -1877,7 +1878,7 @@ impl ManagementEffectStoreV1 {
     }
 
     /// Restricts shared-activity journal writes to runtime-local session controls.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn deny_runtime(
         &self,
         lease: &ProjectActivityLeaseV1,
@@ -1887,7 +1888,7 @@ impl ManagementEffectStoreV1 {
         self.deny_with_lease(JournalLeaseV1::Runtime(lease), effect, reason)
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn deny_with_lease(
         &self,
         lease: JournalLeaseV1<'_>,
@@ -1941,7 +1942,7 @@ impl ManagementEffectStoreV1 {
         }
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn start(
         &self,
         lease: &ProjectMutationLeaseV1,
@@ -1951,7 +1952,7 @@ impl ManagementEffectStoreV1 {
     }
 
     /// Restricts shared-activity journal writes to runtime-local session controls.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn start_runtime(
         &self,
         lease: &ProjectActivityLeaseV1,
@@ -1960,7 +1961,7 @@ impl ManagementEffectStoreV1 {
         self.start_with_lease(JournalLeaseV1::Runtime(lease), effect)
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn start_with_lease(
         &self,
         lease: JournalLeaseV1<'_>,
@@ -2012,7 +2013,7 @@ impl ManagementEffectStoreV1 {
         }
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn complete_started(
         &self,
         lease: &ProjectMutationLeaseV1,
@@ -2024,7 +2025,7 @@ impl ManagementEffectStoreV1 {
         self.complete_from_started_or_replay(JournalLeaseV1::Mutation(lease), effect, evidence_hash)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn complete_started_runtime(
         &self,
         lease: &ProjectActivityLeaseV1,
@@ -2036,7 +2037,7 @@ impl ManagementEffectStoreV1 {
         self.complete_from_started_or_replay(JournalLeaseV1::Runtime(lease), effect, evidence_hash)
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn mark_outcome_unknown(
         &self,
         lease: &ProjectMutationLeaseV1,
@@ -2047,7 +2048,7 @@ impl ManagementEffectStoreV1 {
     }
 
     /// Restricts shared-activity journal writes to runtime-local session controls.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn mark_outcome_unknown_runtime(
         &self,
         lease: &ProjectActivityLeaseV1,
@@ -2057,7 +2058,7 @@ impl ManagementEffectStoreV1 {
         self.mark_outcome_unknown_with_lease(JournalLeaseV1::Runtime(lease), effect, reason)
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn mark_outcome_unknown_with_lease(
         &self,
         lease: JournalLeaseV1<'_>,
@@ -2113,7 +2114,7 @@ impl ManagementEffectStoreV1 {
         }
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn complete_unknown(
         &self,
         lease: &ProjectMutationLeaseV1,
@@ -2169,7 +2170,7 @@ impl ManagementEffectStoreV1 {
         }
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub fn reconcile_abandon(
         &self,
         lease: &ProjectMutationLeaseV1,
@@ -2225,7 +2226,7 @@ impl ManagementEffectStoreV1 {
         }
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn complete_from_started_or_replay(
         &self,
         lease: JournalLeaseV1<'_>,
@@ -2282,7 +2283,7 @@ impl ManagementEffectStoreV1 {
         }
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn checked_effect_state(
         &self,
         lease: &ProjectMutationLeaseV1,
@@ -2298,7 +2299,7 @@ impl ManagementEffectStoreV1 {
         )
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn checked_effect_state_with_lease(
         &self,
         lease: JournalLeaseV1<'_>,
@@ -2322,7 +2323,7 @@ impl ManagementEffectStoreV1 {
         Ok(state)
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn recover_interrupted(
         &self,
         lease: &ProjectMutationLeaseV1,
@@ -2346,7 +2347,7 @@ impl ManagementEffectStoreV1 {
         }
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn has_prepare_reserve(
         &self,
         state: &JournalStateV1,
@@ -2362,7 +2363,7 @@ impl ManagementEffectStoreV1 {
                 .is_some_and(|length| length <= self.limits.max_journal_bytes))
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn has_pending_reserve(
         &self,
         state: &JournalStateV1,
@@ -2389,7 +2390,7 @@ impl ManagementEffectStoreV1 {
                 .is_some_and(|length| length <= self.limits.max_journal_bytes))
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn append(
         &self,
         lease: &ProjectMutationLeaseV1,
@@ -2399,7 +2400,7 @@ impl ManagementEffectStoreV1 {
         self.append_with_lease(JournalLeaseV1::Mutation(lease), state, event)
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn append_with_lease(
         &self,
         lease: JournalLeaseV1<'_>,
@@ -2485,7 +2486,7 @@ impl ManagementEffectStoreV1 {
         })
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn repair_torn_tail(
         &self,
         lease: &ProjectMutationLeaseV1,
@@ -2511,14 +2512,14 @@ impl ManagementEffectStoreV1 {
         Ok(())
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn load(&self) -> Result<JournalStateV1, ManagementEffectStoreError> {
         self.m_validate_directory(&self.root)?;
         let active = self.active_generation()?;
         self.load_at(&active)
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn load_at(
         &self,
         active: &ActiveGenerationV1,
@@ -2537,7 +2538,7 @@ impl ManagementEffectStoreV1 {
         self.parse_journal_bytes(active, &bytes)
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn parse_journal_bytes(
         &self,
         active: &ActiveGenerationV1,
@@ -2545,7 +2546,7 @@ impl ManagementEffectStoreV1 {
     ) -> Result<JournalStateV1, ManagementEffectStoreError> {
         self.parse_journal_bytes_scoped(active, bytes, Some(self.project_scope))
     }
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn parse_journal_bytes_scoped(
         &self,
         active: &ActiveGenerationV1,
@@ -2587,19 +2588,21 @@ impl ManagementEffectStoreV1 {
         }) {
             return Err(ManagementEffectStoreError::CorruptJournal);
         }
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         for effect in state.effects.values() {
             windows_backend::require_inventory(&effect.request)?;
         }
         Ok(state)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn check_runtime_request(
         &self,
         lease: JournalLeaseV1<'_>,
         request: &PrepareManagementEffectV1,
     ) -> Result<(), ManagementEffectStoreError> {
+        #[cfg(windows)]
+        windows_backend::require_inventory(request)?;
         if let JournalLeaseV1::Environment(_) = lease {
             validate_request_shape(self.project_scope, request)?;
             validate_new_inventory_contract(request)?;
@@ -2693,7 +2696,7 @@ impl ManagementEffectStoreV1 {
     }
 
     #[cfg(test)]
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub(super) fn test_open(
         state_dir: &Path,
         expected_lease_root: PathBuf,
@@ -2705,7 +2708,7 @@ impl ManagementEffectStoreV1 {
     }
 
     #[cfg(test)]
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub(super) fn test_journal_path(&self) -> &Path {
         &self.journal_path
     }
@@ -2796,7 +2799,7 @@ impl ManagementEffectStoreV1 {
     }
 
     #[cfg(test)]
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub(super) fn test_append_legacy_prepared(
         &self,
         lease: &ProjectMutationLeaseV1,
@@ -3054,7 +3057,7 @@ struct ManagementInventoryV1 {
     files: BTreeMap<String, PinnedManagementFileV1>,
     directories: BTreeMap<String, (u64, u64)>,
     migration_directories: BTreeMap<String, (File, fs::Metadata)>,
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     windows_directories: BTreeMap<String, ManagementDirectoryV1>,
 }
 
@@ -3202,7 +3205,7 @@ fn management_inventory_mode(
     })
 }
 
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 fn event_from_snapshot(effect: &ManagementEffectSnapshotV1) -> ManagementEffectEventV1 {
     let operation_id = effect.request.operation_id;
     match effect.state {
@@ -3231,7 +3234,7 @@ fn event_from_snapshot(effect: &ManagementEffectSnapshotV1) -> ManagementEffectE
     }
 }
 
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 fn ensure_cursor(
     state: &JournalStateV1,
     expected: ManagementEffectCursorV1,
@@ -3343,7 +3346,7 @@ pub(super) fn validate_new_inventory_contract(
     Ok(())
 }
 
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 fn validate_evidence_hash(
     evidence_hash: ManagementEffectHashV1,
 ) -> Result<(), ManagementEffectStoreError> {
@@ -3354,7 +3357,7 @@ fn validate_evidence_hash(
     }
 }
 
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 fn validate_limits(limits: ManagementEffectLimitsV1) -> Result<(), ManagementEffectStoreError> {
     if limits.max_journal_bytes == 0
         || limits.max_records == 0
@@ -3491,7 +3494,7 @@ fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, ManagementEffectStoreE
     Ok(bytes)
 }
 
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 fn complete_prefix_len(bytes: &[u8]) -> usize {
     if bytes.is_empty() || bytes.last() == Some(&b'\n') {
         bytes.len()
@@ -3749,7 +3752,7 @@ fn unsupported() -> ManagementEffectStoreError {
 
 #[cfg(not(unix))]
 impl ManagementEffectStoreV1 {
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn inspect_open_at_state_dir(
         _project_root: &Path,
         _state_dir: &Path,
@@ -3758,7 +3761,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub(crate) fn inspect_open_with_read_lease(
         _project: &Path,
         _state: &Path,
@@ -3785,7 +3788,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn open(
         _project_root: &Path,
         _lease: &ProjectMutationLeaseV1,
@@ -3793,7 +3796,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn open_at_state_dir(
         _project_root: &Path,
         _state_dir: &Path,
@@ -3802,22 +3805,22 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn capacity(&self) -> Result<ManagementEffectCapacityV1, ManagementEffectStoreError> {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn cursor(&self) -> Result<ManagementEffectCursorV1, ManagementEffectStoreError> {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn effects(&self) -> Result<Vec<ManagementEffectSnapshotV1>, ManagementEffectStoreError> {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn effects_page(
         &self,
         _expected: ManagementEffectCursorV1,
@@ -3828,7 +3831,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn effect(
         &self,
         _operation_id: ManagementOperationIdV1,
@@ -3836,7 +3839,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn event_evidence(
         &self,
         _operation_id: ManagementOperationIdV1,
@@ -3846,7 +3849,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn latest_event_evidence(
         &self,
         _operation_id: ManagementOperationIdV1,
@@ -3855,14 +3858,14 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn blocker(
         &self,
     ) -> Result<Option<ManagementEffectSnapshotV1>, ManagementEffectStoreError> {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn prepared_effect(
         &self,
         _operation_id: ManagementOperationIdV1,
@@ -3870,7 +3873,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn unknown_effect(
         &self,
         _operation_id: ManagementOperationIdV1,
@@ -3878,7 +3881,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn prepare(
         &self,
         _lease: &ProjectMutationLeaseV1,
@@ -3888,6 +3891,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
+    #[cfg(not(windows))]
     pub fn prepare_runtime(
         &self,
         _lease: &ProjectActivityLeaseV1,
@@ -3897,7 +3901,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn deny(
         &self,
         _lease: &ProjectMutationLeaseV1,
@@ -3907,6 +3911,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
+    #[cfg(not(windows))]
     pub fn deny_runtime(
         &self,
         _lease: &ProjectActivityLeaseV1,
@@ -3916,7 +3921,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn start(
         &self,
         _lease: &ProjectMutationLeaseV1,
@@ -3925,6 +3930,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
+    #[cfg(not(windows))]
     pub fn start_runtime(
         &self,
         _lease: &ProjectActivityLeaseV1,
@@ -3933,7 +3939,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn complete_started(
         &self,
         _lease: &ProjectMutationLeaseV1,
@@ -3943,6 +3949,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
+    #[cfg(not(windows))]
     pub fn complete_started_runtime(
         &self,
         _lease: &ProjectActivityLeaseV1,
@@ -3952,7 +3959,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn mark_outcome_unknown(
         &self,
         _lease: &ProjectMutationLeaseV1,
@@ -3962,6 +3969,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
+    #[cfg(not(windows))]
     pub fn mark_outcome_unknown_runtime(
         &self,
         _lease: &ProjectActivityLeaseV1,
@@ -3971,7 +3979,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn complete_unknown(
         &self,
         _lease: &ProjectMutationLeaseV1,
@@ -3981,7 +3989,7 @@ impl ManagementEffectStoreV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn reconcile_abandon(
         &self,
         _lease: &ProjectMutationLeaseV1,
@@ -4029,12 +4037,12 @@ impl ManagementEffectInspectV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn root_identity(&self) -> Result<(u64, u64), ManagementEffectStoreError> {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn latest_event_evidence(
         &self,
         _operation_id: ManagementOperationIdV1,
@@ -4043,7 +4051,7 @@ impl ManagementEffectInspectV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub fn event_evidence(
         &self,
         _operation_id: ManagementOperationIdV1,
@@ -4053,7 +4061,7 @@ impl ManagementEffectInspectV1 {
         Err(unsupported())
     }
 
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(windows))]
     pub(crate) fn verify_read_snapshot(&self) -> Result<(), ManagementEffectStoreError> {
         Err(unsupported())
     }
@@ -4083,7 +4091,7 @@ impl ManagementEffectInspectV1 {
     }
 }
 
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 impl ManagementEffectStoreV1 {
     fn m_open(
         &self,
@@ -4094,7 +4102,7 @@ impl ManagementEffectStoreV1 {
         {
             open_journal(path, write)
         }
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         {
             self.w_open(path, write)
         }
@@ -4104,7 +4112,7 @@ impl ManagementEffectStoreV1 {
         {
             read_bounded(path, max)
         }
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         {
             self.w_read(path, max)
         }
@@ -4120,7 +4128,7 @@ impl ManagementEffectStoreV1 {
         {
             validate_private_directory(path)
         }
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         {
             self.w_directory(path)
         }
@@ -4130,7 +4138,7 @@ impl ManagementEffectStoreV1 {
         {
             validate_private_file(path)
         }
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         {
             self.w_open(path, false).map(|_| ())
         }
@@ -4140,7 +4148,7 @@ impl ManagementEffectStoreV1 {
         {
             ensure_private_directory(path)
         }
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         {
             self.w_ensure(path)
         }
@@ -4150,7 +4158,7 @@ impl ManagementEffectStoreV1 {
         {
             Ok(fs::symlink_metadata(path)?.len())
         }
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         {
             Ok(self.w_open(path.as_ref(), false)?.metadata()?.len())
         }
@@ -4160,7 +4168,7 @@ impl ManagementEffectStoreV1 {
         {
             sync_directory(path)
         }
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         {
             self.w_sync(path)
         }
@@ -4170,7 +4178,7 @@ impl ManagementEffectStoreV1 {
         {
             generation::write_new(path, bytes)
         }
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         {
             self.w_write_new(path, bytes)
         }
@@ -4184,7 +4192,7 @@ impl ManagementEffectStoreV1 {
                 Err(error) => Err(error.into()),
             }
         }
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         {
             self.w_present(path)
         }
@@ -4198,7 +4206,7 @@ impl ManagementEffectStoreV1 {
         {
             fs::rename(source, target).map_err(Into::into)
         }
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         {
             self.w_rename(source, target)
         }
@@ -4208,7 +4216,7 @@ impl ManagementEffectStoreV1 {
         {
             fs::rename(source, target).map_err(Into::into)
         }
-        #[cfg(all(test, windows))]
+        #[cfg(windows)]
         {
             self.w_replace(source, target)
         }

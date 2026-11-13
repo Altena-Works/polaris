@@ -1,6 +1,6 @@
 //! Pure V1 journal envelopes and replay reducer.
 
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(unix, windows))]
 use super::{
     JOURNAL_VERSION, ManagementEffectEventEvidenceV1, ManagementEffectStateV1,
     ManagementEffectStoreError, validate_evidence_hash,
@@ -55,7 +55,7 @@ impl JournalStateV1 {
         }
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub(super) fn apply(
         &mut self,
         envelope: JournalEnvelopeV1,
@@ -93,7 +93,7 @@ impl JournalStateV1 {
         Ok(())
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     pub(super) fn apply_event(
         &mut self,
         sequence: u64,
@@ -173,7 +173,7 @@ impl JournalStateV1 {
         Ok(())
     }
 
-    #[cfg(any(unix, all(test, windows)))]
+    #[cfg(any(unix, windows))]
     fn transition(
         &mut self,
         operation_id: ManagementOperationIdV1,

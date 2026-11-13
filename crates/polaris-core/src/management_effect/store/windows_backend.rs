@@ -41,6 +41,7 @@ pub(super) struct WindowsStoreV1 {
     state: Arc<WindowsFamilyDirectory>,
     root: Arc<WindowsFamilyDirectory>,
     path: PathBuf,
+    state_path: PathBuf,
 }
 impl std::fmt::Debug for WindowsStoreV1 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -49,6 +50,7 @@ impl std::fmt::Debug for WindowsStoreV1 {
 }
 impl WindowsStoreV1 {
     fn directory(&self, path: &Path) -> Result<Arc<WindowsFamilyDirectory>> {
+        crate::windows_fs::verify_store_entry(&self.state_path)?;
         if let Some(project) = &self._project {
             project.revalidate().map_err(error)?;
         }
@@ -371,6 +373,7 @@ impl ManagementEffectStoreV1 {
         create: bool,
         project: Option<WindowsPinnedDirectory>,
     ) -> Result<Option<Self>> {
+        crate::windows_fs::verify_store_entry(state)?;
         validate_limits(limits)?;
         crate::project_mutation::ProjectReadLeaseV1::Mutation(lease)
             .verify(state)
@@ -413,6 +416,7 @@ impl ManagementEffectStoreV1 {
                 state: state_pin,
                 root,
                 path: root_path,
+                state_path: state.into(),
             })),
         };
         if create {
@@ -480,21 +484,20 @@ impl ManagementEffectStoreV1 {
             MigrationInspectionV2::default(),
         )
     }
-    pub(super) fn check_runtime_request(
-        &self,
-        lease: JournalLeaseV1<'_>,
-        request: &PrepareManagementEffectV1,
-    ) -> Result<()> {
-        if matches!(lease, JournalLeaseV1::Runtime(_)) {
-            return Err(unsupported());
-        }
-        require_inventory(request)
-    }
     pub(super) fn check_journal_lease(&self, lease: JournalLeaseV1<'_>) -> Result<()> {
-        let JournalLeaseV1::Mutation(lease) = lease else {
-            return Err(unsupported());
+        use crate::project_mutation::ProjectReadLeaseV1;
+        let read = match lease {
+            JournalLeaseV1::Mutation(lease) => ProjectReadLeaseV1::Mutation(lease),
+            JournalLeaseV1::Runtime(lease) | JournalLeaseV1::Environment(lease) => {
+                ProjectReadLeaseV1::Activity(lease)
+            }
         };
-        self.check_lease(lease)
+        if read.store_root() != self.expected_lease_root {
+            return Err(ManagementEffectStoreError::WrongProjectLease);
+        }
+        read.verify(&self.state_dir)
+            .map_err(|_| ManagementEffectStoreError::WrongProjectLease)?;
+        self.windows()?.directory(&self.root).map(|_| ())
     }
     pub(super) fn check_lease(&self, lease: &ProjectMutationLeaseV1) -> Result<()> {
         if lease.store_root() != self.expected_lease_root {

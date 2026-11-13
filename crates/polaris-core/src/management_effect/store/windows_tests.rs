@@ -792,3 +792,115 @@ fn windows_management_effect_replay_request_validation_keeps_scope_and_inventory
         ));
     }
 }
+
+fn runtime_request(
+    store: &ManagementEffectStoreV1,
+    number: u128,
+    inventory: &str,
+) -> PrepareManagementEffectV1 {
+    let mut request = native_request(store, number);
+    request.inventory = ManagementInventoryIdV1::parse(inventory).unwrap();
+    request.scope.permission = ManagementPermissionScopeV1::LocalSession;
+    request
+}
+
+#[test]
+fn windows_management_effect_native_runtime_shared_activity_lifecycle() {
+    let (project, state, owner) = native_fixture("runtime-lifecycle");
+    let lease = owner.try_mutation().unwrap();
+    let store = ManagementEffectStoreV1::open_at_state_dir(&project, &state, &lease).unwrap();
+    drop(lease);
+    let activity = owner.try_activity().unwrap();
+    let sibling = owner.try_activity().unwrap();
+    assert!(matches!(
+        owner.try_mutation(),
+        Err(crate::project_mutation::ProjectMutationError::Busy)
+    ));
+    for (number, inventory) in [(1, "D10"), (2, "D12"), (3, "D21"), (4, "D23"), (5, "D24")] {
+        let request = runtime_request(&store, number, inventory);
+        let PrepareManagementEffectOutcomeV1::Prepared(prepared) = store
+            .prepare_runtime(&activity, store.cursor().unwrap(), request.clone())
+            .unwrap()
+        else {
+            panic!("fresh runtime effect")
+        };
+        let started = store.start_runtime(&sibling, &prepared).unwrap();
+        store
+            .complete_started_runtime(
+                &activity,
+                &started,
+                ManagementEffectHashV1::digest(b"runtime receipt"),
+            )
+            .unwrap();
+        let before = fs::read(&store.journal_path).unwrap();
+        store
+            .complete_started_runtime(
+                &sibling,
+                &started,
+                ManagementEffectHashV1::digest(b"runtime receipt"),
+            )
+            .unwrap();
+        assert_eq!(fs::read(&store.journal_path).unwrap(), before);
+        assert_eq!(
+            store.effect(request.operation_id).unwrap().unwrap().request,
+            request
+        );
+    }
+    drop(activity);
+    drop(sibling);
+    let lease = owner.try_mutation().unwrap();
+    let reopened = ManagementEffectStoreV1::open_at_state_dir(&project, &state, &lease).unwrap();
+    assert_eq!(reopened.effects().unwrap().len(), 5);
+    assert_eq!(reopened.cursor().unwrap(), store.cursor().unwrap());
+}
+
+#[test]
+fn windows_management_effect_native_runtime_refusals_preserve_journal() {
+    let (project, state, owner) = native_fixture("runtime-refusals");
+    let lease = owner.try_mutation().unwrap();
+    let store = ManagementEffectStoreV1::open_at_state_dir(&project, &state, &lease).unwrap();
+    drop(lease);
+    let activity = owner.try_activity().unwrap();
+    let (_, _, other) = native_fixture("runtime-other");
+    let wrong = other.try_activity().unwrap();
+    let cursor = store.cursor().unwrap();
+    let before = fs::read(&store.journal_path).unwrap();
+    assert!(matches!(
+        store.prepare_runtime(&wrong, cursor, runtime_request(&store, 1, "D24")),
+        Err(ManagementEffectStoreError::WrongProjectLease)
+    ));
+    for change in 0..5 {
+        let mut request = runtime_request(&store, 1, "D24");
+        match change {
+            0 => request.inventory = ManagementInventoryIdV1::parse("T07").unwrap(),
+            1 => request.scope.permission = ManagementPermissionScopeV1::System,
+            2 => request.scope.session = None,
+            3 => {
+                request.scope.account_binding =
+                    Some(ManagementEffectHashV1::digest(b"foreign account"))
+            }
+            _ => request.rewind = ManagementRewindDispositionV1::CapturedRestorable,
+        }
+        assert!(matches!(
+            store.prepare_runtime(&activity, cursor, request),
+            Err(ManagementEffectStoreError::InvalidInventoryContract)
+        ));
+        assert_eq!(fs::read(&store.journal_path).unwrap(), before);
+    }
+    let PrepareManagementEffectOutcomeV1::Prepared(declined) = store
+        .prepare_runtime(&activity, cursor, runtime_request(&store, 1, "D24"))
+        .unwrap()
+    else {
+        panic!("fresh approval")
+    };
+    store
+        .deny_runtime(&activity, &declined, ManagementDenialReasonV1::UserDeclined)
+        .unwrap();
+    let denied = fs::read(&store.journal_path).unwrap();
+    assert!(store.start_runtime(&activity, &declined).is_err());
+    assert!(matches!(
+        store.prepare_runtime(&activity, cursor, runtime_request(&store, 2, "D23")),
+        Err(ManagementEffectStoreError::StaleCursor)
+    ));
+    assert_eq!(fs::read(&store.journal_path).unwrap(), denied);
+}
