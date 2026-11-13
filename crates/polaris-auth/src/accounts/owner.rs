@@ -11,12 +11,47 @@ use std::time::{Duration, Instant};
 use crate::accounts::directory::SlotLease;
 use crate::accounts::observation::Observations;
 use crate::accounts::store::{AccountState, AccountStore, Reservation, SlotView};
-use crate::token::{IdentityRule, post_token_bound};
+use crate::token::IdentityRule;
 use crate::{AuthError, CLIENT_ID, Credentials, REDIRECT_URI};
 
 const LEASE_WAIT: Duration = Duration::from_secs(35);
 const SAVE_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(100);
+
+#[cfg(all(test, windows))]
+mod windows_admission_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn windows_m2_account_both_token_grants_refuse_without_entry_owner() {
+        let server = wiremock::MockServer::start().await;
+        for (grant, rule) in [
+            ("authorization_code", IdentityRule::Required),
+            (
+                "refresh_token",
+                IdentityRule::SameAccount("synthetic-account"),
+            ),
+        ] {
+            let result =
+                post_token_bound(&server.uri(), &[("grant_type", grant)], None, rule).await;
+            assert!(matches!(result, Err(AuthError::Protection)));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+}
+
+/// Both exchanges use the retained entry owner immediately before network I/O.
+/// There is no await between this check and construction/sending of the POST.
+async fn post_token_bound(
+    issuer: &str,
+    form: &[(&str, &str)],
+    fallback_refresh: Option<&str>,
+    identity: IdentityRule<'_>,
+) -> Result<Credentials, AuthError> {
+    #[cfg(windows)]
+    crate::windows_store::verify_current()?;
+    crate::token::post_token_bound(issuer, form, fallback_refresh, identity).await
+}
 
 /// A token for one registration generation and token revision.
 pub struct AccessToken {

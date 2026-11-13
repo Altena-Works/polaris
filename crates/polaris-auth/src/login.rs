@@ -12,8 +12,10 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-#[cfg(not(windows))]
 use crate::{pkce, store, token};
+
+#[cfg(windows)]
+mod windows;
 
 use crate::{AuthError, CALLBACK_PORT, CLIENT_ID, Credentials, REDIRECT_URI, SCOPE};
 
@@ -233,14 +235,13 @@ async fn launch_browser_command(mut command: tokio::process::Command) -> Result<
 }
 
 #[cfg(windows)]
-pub async fn launch_browser(_url: &str) -> Result<(), AuthError> {
-    Err(AuthError::Protection)
+pub async fn launch_browser(url: &str) -> Result<(), AuthError> {
+    windows::launch_browser(url).await
 }
 
 /// The full login sequence. Binds before opening the browser. In the
 /// reverse order, by the time the user finishes authorizing, we might not
 /// yet be listening, and miss the callback.
-#[cfg(not(windows))]
 pub async fn run(issuer: &str, store_path: &Path) -> Result<Credentials, AuthError> {
     run_with_callback(issuer, store_path, |url, state| async move {
         let listener = bind_callback().await?;
@@ -253,7 +254,6 @@ pub async fn run(issuer: &str, store_path: &Path) -> Result<Credentials, AuthErr
 }
 
 /// Use the caller's ephemeral browser UI with the same PKCE exchange/store.
-#[cfg(not(windows))]
 pub async fn run_with_callback<C, F>(
     issuer: &str,
     store_path: &Path,
@@ -263,32 +263,19 @@ where
     C: FnOnce(String, String) -> F,
     F: std::future::Future<Output = Result<String, AuthError>>,
 {
+    #[cfg(windows)]
+    crate::windows_store::admit_credentials_path(store_path)?;
     let p = pkce::generate()?;
     let state = pkce::random_urlsafe(16)?;
     let url = authorize_url(&p.challenge, &state);
     let code = callback(url, state).await?;
+    // The browser wait is an external boundary. Re-admit before the POST,
+    // including when a callback was supplied by another UI.
+    #[cfg(windows)]
+    crate::windows_store::admit_credentials_path(store_path)?;
     let creds = token::exchange_code(issuer, &code, &p.verifier).await?;
     store::save_to(store_path, &creds)?;
     Ok(creds)
-}
-
-#[cfg(windows)]
-pub async fn run_with_callback<C, F>(
-    _issuer: &str,
-    _store_path: &Path,
-    _callback: C,
-) -> Result<Credentials, AuthError>
-where
-    C: FnOnce(String, String) -> F,
-    F: std::future::Future<Output = Result<String, AuthError>>,
-{
-    Err(AuthError::Protection)
-}
-
-/// Windows credential storage is unavailable; refuse before login side effects.
-#[cfg(windows)]
-pub async fn run(_issuer: &str, _store_path: &Path) -> Result<Credentials, AuthError> {
-    Err(AuthError::Protection)
 }
 
 #[cfg(test)]
@@ -348,6 +335,17 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_auth_login_unavailable_before_callback_or_browser() {
+        assert!(matches!(
+            launch_browser(&authorize_url("synthetic", "state")).await,
+            Err(AuthError::Protection)
+        ));
+        assert!(matches!(
+            run_with_callback(crate::ISSUER, Path::new("missing"), |_, _| async {
+                panic!("uninitialized auth reached callback")
+            })
+            .await,
+            Err(AuthError::Protection)
+        ));
         for (issuer, store_path) in [
             ("", Path::new("missing-relative-store")),
             (

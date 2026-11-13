@@ -403,6 +403,26 @@ fn selected(store: Store, path: &Path) -> Result<&'static Owner, AuthError> {
     Ok(owner)
 }
 
+/// Verify the fixed credential destination before browser or token side effects.
+pub(crate) fn admit_credentials_path(path: &Path) -> Result<(), AuthError> {
+    let owner = selected(Store::Credentials, path)?;
+    let mut state = owner.state.lock().map_err(|_| AuthError::Protection)?;
+    if state.failed {
+        return Err(AuthError::Protection);
+    }
+    // Metadata only, without creating a lock or reading credential bytes.
+    for name in [
+        Store::Credentials.name(),
+        &Store::Credentials.temporary(),
+        LOCK,
+    ] {
+        if let Some(file) = owner.optional(name).map_err(|_| AuthError::Protection)? {
+            state.remember(&file)?;
+        }
+    }
+    owner.verify()
+}
+
 pub(crate) fn default_path(store: Store) -> Result<PathBuf, AuthError> {
     let owner = current_owner()?;
     Ok(owner.path(store))
@@ -575,12 +595,20 @@ pub(crate) fn with_snapshot<R>(
 
 #[cfg(test)]
 pub(crate) fn install_test_home(home: &Path) -> Result<(), AuthError> {
+    install_test_home_with_verifier(home, || Ok(()))
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_home_with_verifier(
+    home: &Path,
+    verify_entry: fn() -> Result<(), AuthError>,
+) -> Result<(), AuthError> {
     if CURRENT.get().is_some() {
         root(home)?;
         return Ok(());
     }
     CURRENT
-        .set(Arc::new(Owner::open(home, || Ok(()))?))
+        .set(Arc::new(Owner::open(home, verify_entry)?))
         .map_err(|_| AuthError::Protection)
 }
 
