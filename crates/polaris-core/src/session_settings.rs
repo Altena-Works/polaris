@@ -440,9 +440,9 @@ fn change_goal(
     Ok(goal)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod owner;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use owner::{
     PreparedSessionSettingsV1, SessionSettingsError, SessionSettingsOwnerV1,
     SessionSettingsPreviewV1,
