@@ -79,7 +79,7 @@ mod windows {
         GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
         GetVolumeNameForVolumeMountPointW, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
         LockFileEx, OPEN_EXISTING, ReadFile, SetFileInformationByHandle, SetFilePointerEx,
-        UnlockFileEx, VOLUME_NAME_GUID, WriteFile,
+        UnlockFileEx, VOLUME_NAME_GUID, VOLUME_NAME_NT, WriteFile,
     };
     use windows_sys::Win32::System::IO::{IO_STATUS_BLOCK, OVERLAPPED};
     use windows_sys::Win32::System::Threading::{
@@ -2071,6 +2071,134 @@ mod windows {
             self.revalidate()?;
             self.guard.root.rename_child_no_clobber(source, target)?;
             self.revalidate()
+        }
+
+        /// Move one private child between retained parents on the same volume.
+        /// Existing targets are never replaced; callers release child pins first.
+        pub fn move_child_no_clobber(
+            &self,
+            source: &OsStr,
+            destination: &Self,
+            target: &OsStr,
+        ) -> Result<(), AuthError> {
+            component(source)?;
+            let name = component(target)?;
+            self.revalidate()?;
+            destination.revalidate()?;
+            let parent = &self.guard.root;
+            let target_parent = &destination.guard.root;
+            if !parent.identity().same_volume(target_parent.identity())
+                || parent.directory.0.volume_guid != target_parent.directory.0.volume_guid
+                || parent.user != target_parent.user
+                || self.identity() == destination.identity() && source == target
+            {
+                return Err(AuthError::Protection);
+            }
+            let handle = relative(
+                &parent.directory,
+                source,
+                true,
+                false,
+                PRIVATE_DIRECTORY_ACCESS | 0x0001_0000,
+                null_mut(),
+            )?;
+            let before = identity(handle.as_raw_handle(), true)?;
+            if !before.same_volume(parent.identity())
+                || final_guid(handle.as_raw_handle())? != parent.directory.0.volume_guid
+            {
+                return Err(AuthError::Protection);
+            }
+            private_security(handle.as_raw_handle(), &parent.user)?;
+            let name = if self.identity() == destination.identity() {
+                name
+            } else {
+                // All target ancestors remain pinned without DELETE sharing.
+                // Derive the NT name from that handle, never caller text or CWD.
+                let mut path = vec![0u16; 32_768];
+                let length = unsafe {
+                    GetFinalPathNameByHandleW(
+                        target_parent.directory.as_raw_handle(),
+                        path.as_mut_ptr(),
+                        path.len() as u32,
+                        VOLUME_NAME_NT,
+                    )
+                };
+                if length == 0 {
+                    return Err(native_error());
+                }
+                if length as usize >= path.len() {
+                    return Err(AuthError::Protection);
+                }
+                path.truncate(length as usize);
+                if !path.starts_with(&"\\Device\\".encode_utf16().collect::<Vec<_>>())
+                    || path.contains(&0)
+                {
+                    return Err(AuthError::Protection);
+                }
+                if path.last() != Some(&(b'\\' as u16)) {
+                    path.push(b'\\' as u16);
+                }
+                path.extend_from_slice(&name);
+                if path.len() > 32_768 {
+                    return Err(AuthError::Protection);
+                }
+                destination.revalidate()?;
+                path
+            };
+            let size = size_of::<RenameInformation>() + (name.len() - 1) * 2;
+            let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
+            let information = buffer.as_mut_ptr().cast::<RenameInformation>();
+            unsafe {
+                (*information).replace_if_exists = 0;
+                (*information).root_directory = null_mut();
+                (*information).file_name_length = ((name.len() - 1) * 2) as u32;
+                std::ptr::copy_nonoverlapping(
+                    name.as_ptr(),
+                    (*information).file_name.as_mut_ptr(),
+                    name.len() - 1,
+                );
+            }
+            let mut status = unsafe { zeroed() };
+            nt_result(unsafe {
+                NtSetInformationFile(
+                    handle.as_raw_handle(),
+                    &mut status,
+                    buffer.as_ptr().cast(),
+                    size as u32,
+                    10,
+                )
+            })
+            .map_err(|error| match error {
+                AuthError::Io(error) => AuthError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("Native directory move: {error}"),
+                )),
+                error => error,
+            })?;
+            self.revalidate()?;
+            destination.revalidate()?;
+            if identity(handle.as_raw_handle(), true)? != before {
+                return Err(AuthError::Protection);
+            }
+            private_security(handle.as_raw_handle(), &parent.user)?;
+            let verifier = relative_shared(
+                &target_parent.directory,
+                target,
+                true,
+                false,
+                PRIVATE_DIRECTORY_ACCESS,
+                null_mut(),
+                7,
+            )?;
+            if identity(verifier.as_raw_handle(), true)? != before
+                || final_guid(verifier.as_raw_handle())? != target_parent.directory.0.volume_guid
+            {
+                return Err(AuthError::Protection);
+            }
+            private_security(verifier.as_raw_handle(), &target_parent.user)?;
+            self.sync_all()?;
+            destination.sync_all()?;
+            Ok(())
         }
     }
 

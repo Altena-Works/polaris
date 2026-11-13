@@ -77,7 +77,7 @@ pub mod session;
 pub mod session_manager;
 pub mod session_settings;
 pub mod session_store;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod session_switch;
 pub mod similarity;
 pub mod spare;

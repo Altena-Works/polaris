@@ -1,7 +1,7 @@
 //! Project-owned local session switches. A started switch is never replayed
 //! after an uncertain writer result; its operation ID identifies one child.
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use crate::{
     conversation_state::{HistoryMode, content_hash, expected_fork_snapshot},
@@ -20,12 +20,18 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::{io, path::Path};
+
+#[cfg(unix)]
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    io::{Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::Path,
 };
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::*;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -155,11 +161,11 @@ impl SessionSwitchOwner<'_> {
                     .into());
                 }
                 if partial {
+                    #[cfg(windows)]
+                    validate_orphan_candidate(&child_path)?;
                     let orphan_root = ensure_orphan_root(data_root)?;
                     let orphan_path = orphan_root.join(effect.request.operation_id.as_hex());
-                    fs::rename(&child_path, &orphan_path)?;
-                    fs::File::open(&sessions_root)?.sync_all()?;
-                    fs::File::open(&orphan_root)?.sync_all()?;
+                    quarantine_child(&sessions_root, &child_path, &orphan_root, &orphan_path)?;
                     let evidence = orphan_evidence(&orphan_path, effect.request.request_hash)?;
                     let unknown = self
                         .effects
@@ -178,8 +184,8 @@ impl SessionSwitchOwner<'_> {
                     )
                     .into());
                 }
-                fs::File::open(&child_path)?.sync_all()?;
-                fs::File::open(&sessions_root)?.sync_all()?;
+                sync_directory(&child_path)?;
+                sync_directory(&sessions_root)?;
                 SessionManagerStore::repair_published_child(
                     &family_root(self.state_dir)?,
                     &child_id,
@@ -299,6 +305,14 @@ impl SessionSwitchOwner<'_> {
     ) -> Result<PersistedSession, SessionSwitchError> {
         if inventory.encoded() != "T06" {
             return Err(ManagementEffectStoreError::InvalidInventoryContract.into());
+        }
+        #[cfg(windows)]
+        if workflow.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Workflow storage is unavailable on Windows",
+            )
+            .into());
         }
         let source_snapshot = source.map(PersistedSession::snapshot).transpose()?;
         if source_snapshot
@@ -500,6 +514,22 @@ impl SessionSwitchOwner<'_> {
     }
 }
 
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> io::Result<()> {
+    fs::File::open(path)?.sync_all()
+}
+#[cfg(unix)]
+fn quarantine_child(
+    sessions: &Path,
+    child: &Path,
+    orphans: &Path,
+    target: &Path,
+) -> io::Result<()> {
+    fs::rename(child, target)?;
+    sync_directory(sessions)?;
+    sync_directory(orphans)
+}
+
 fn state_hash(
     state: &crate::conversation_state::ConversationStateV2,
 ) -> io::Result<ManagementEffectHashV1> {
@@ -515,6 +545,7 @@ fn matches_descriptor(
         && state_hash(&snapshot.state)? == descriptor.expected_state_hash)
 }
 
+#[cfg(unix)]
 fn switch_descriptor_root(state_dir: &Path) -> io::Result<std::path::PathBuf> {
     let parent = fs::canonicalize(state_dir)?;
     let root = parent.join("session-switches-v1");
@@ -535,10 +566,12 @@ fn switch_descriptor_root(state_dir: &Path) -> io::Result<std::path::PathBuf> {
     fs::canonicalize(root)
 }
 
+#[cfg(unix)]
 fn descriptor_path(root: &Path, id: ManagementOperationIdV1) -> std::path::PathBuf {
     root.join(format!("{}.json", id.as_hex()))
 }
 
+#[cfg(unix)]
 fn write_descriptor(state_dir: &Path, descriptor: &SwitchDescriptor) -> io::Result<Vec<u8>> {
     let root = switch_descriptor_root(state_dir)?;
     let bytes = serde_json::to_vec(descriptor)?;
@@ -559,11 +592,8 @@ fn write_descriptor(state_dir: &Path, descriptor: &SwitchDescriptor) -> io::Resu
     Ok(bytes)
 }
 
-fn read_descriptor(
-    state_dir: &Path,
-    effect: &crate::management_effect::ManagementEffectSnapshotV1,
-    project: ManagementEffectHashV1,
-) -> io::Result<SwitchDescriptor> {
+#[cfg(unix)]
+fn read_descriptor_bytes(state_dir: &Path, id: ManagementOperationIdV1) -> io::Result<Vec<u8>> {
     let parent = fs::canonicalize(state_dir)?;
     let root = parent.join("session-switches-v1");
     let root_metadata = fs::symlink_metadata(&root)?;
@@ -572,7 +602,7 @@ fn read_descriptor(
             "Conversation switch record storage is not a directory",
         ));
     }
-    let path = descriptor_path(&root, effect.request.operation_id);
+    let path = descriptor_path(&root, id);
     let metadata = fs::symlink_metadata(&path)?;
     if !metadata.file_type().is_file()
         || metadata.file_type().is_symlink()
@@ -588,6 +618,15 @@ fn read_descriptor(
         .open(path)?;
     let mut bytes = Vec::new();
     file.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_descriptor(
+    state_dir: &Path,
+    effect: &crate::management_effect::ManagementEffectSnapshotV1,
+    project: ManagementEffectHashV1,
+) -> io::Result<SwitchDescriptor> {
+    let bytes = read_descriptor_bytes(state_dir, effect.request.operation_id)?;
     let descriptor: SwitchDescriptor = serde_json::from_slice(&bytes)?;
     if bytes.len() > 16 * 1024
         || serde_json::to_vec(&descriptor)? != bytes
@@ -615,6 +654,7 @@ fn read_descriptor(
     Ok(descriptor)
 }
 
+#[cfg(unix)]
 fn is_partial_child(child_path: &Path, descriptor: &SwitchDescriptor) -> io::Result<bool> {
     let state_path = child_path.join("state.json");
     let metadata = match fs::symlink_metadata(&state_path) {
@@ -637,6 +677,7 @@ fn is_partial_child(child_path: &Path, descriptor: &SwitchDescriptor) -> io::Res
     Ok(false)
 }
 
+#[cfg(unix)]
 fn ensure_orphan_root(data_root: &Path) -> io::Result<std::path::PathBuf> {
     let parent = fs::canonicalize(data_root)?;
     let root = parent.join("session-switch-orphans-v1");
@@ -670,6 +711,7 @@ fn orphan_evidence(
     ))
 }
 
+#[cfg(unix)]
 fn hash_orphan_tree(
     directory: &Path,
     hasher: &mut Sha256,
@@ -745,6 +787,7 @@ fn child_evidence(
     )
 }
 
+#[cfg(unix)]
 fn private_child_exists(parent: &Path, child: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(parent) {
         Ok(metadata) if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() => {
@@ -768,6 +811,7 @@ fn new_operation_id() -> Result<ManagementOperationIdV1, SessionSwitchError> {
     ManagementOperationIdV1::random().map_err(|error| io::Error::other(error.to_string()).into())
 }
 
+#[cfg(unix)]
 fn family_root(state_dir: &Path) -> io::Result<std::path::PathBuf> {
     let parent = fs::canonicalize(state_dir)?;
     let root = parent.join("tui-admissions-v1");
@@ -794,6 +838,7 @@ fn family_root(state_dir: &Path) -> io::Result<std::path::PathBuf> {
     Ok(canonical)
 }
 
+#[cfg(unix)]
 fn existing_family_root(state_dir: &Path) -> io::Result<Option<std::path::PathBuf>> {
     let parent = fs::canonicalize(state_dir)?;
     let root = parent.join("tui-admissions-v1");
@@ -813,7 +858,10 @@ fn effect_as_store_io(error: ManagementEffectStoreError) -> StoreError {
     StoreError::Io(io::Error::other(error.to_string()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+mod windows_tests;
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::project_mutation::ProjectMutationOwnerV1;
