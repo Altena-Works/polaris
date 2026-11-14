@@ -20,6 +20,8 @@ pub mod predicate;
 pub mod read;
 mod schema_validate;
 pub mod skill;
+#[cfg(windows)]
+pub mod windows_helper;
 pub mod write;
 
 pub use schema_validate::{McpSchema, McpSchemaError, validate};

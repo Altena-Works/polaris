@@ -27,6 +27,7 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::*;
 
 pub mod grants;
+pub mod helper;
 pub mod profiles;
 
 const TICK: Duration = Duration::from_millis(20);

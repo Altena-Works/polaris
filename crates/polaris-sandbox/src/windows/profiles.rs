@@ -764,6 +764,30 @@ pub struct ProfileBinding {
     pub sid: String,
     pub folder_identity: WindowsFileIdentity,
 }
+/// Child-side attestation, never profile ownership or creation authority. The
+/// actual process token must separately match this derived SID. Disposable
+/// fixture names have the same restriction semantics as product names.
+pub(super) fn attest_helper_binding(
+    root: &WindowsPinnedDirectory,
+    binding: &ProfileBinding,
+) -> io::Result<WindowsPinnedDirectory> {
+    let canonical = canonical(root)?;
+    let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
+    let product = profile_name(Namespace::Product, binding.mode, &digest);
+    let fixture = format!("p.test.{}.{}", binding.mode.letter(), base32(&digest));
+    if root.identity() != binding.root_identity
+        || digest != binding.root_digest
+        || (binding.name != product && binding.name != fixture)
+        || Sid::derive(&binding.name)?.text()? != binding.sid
+    {
+        return Err(invalid("Helper root/profile binding differs"));
+    }
+    let (_, folder) = folder(&binding.sid)?;
+    if folder.identity() != binding.folder_identity {
+        return Err(invalid("Helper profile folder generation differs"));
+    }
+    Ok(folder)
+}
 impl BoundProfile {
     pub(super) fn state_identity(&self) -> WindowsFileIdentity {
         self.0.storage.identity()

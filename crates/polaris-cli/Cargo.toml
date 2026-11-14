@@ -13,6 +13,10 @@ path = "src/main.rs"
 name = "polaris-git-askpass"
 path = "src/bin/polaris-git-askpass.rs"
 
+[[bin]]
+name = "polaris-helper"
+path = "src/bin/polaris-helper.rs"
+
 [dependencies]
 polaris-memory = { path = "../polaris-memory" }
 polaris-auth = { path = "../polaris-auth" }

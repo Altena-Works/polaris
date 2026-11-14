@@ -195,6 +195,31 @@ fn count_overlapping(haystack: &str, needle: &str) -> usize {
     count
 }
 
+/// Windows helper has already loaded the original through a bounded reader.
+/// Reuse the exact edit match semantics without reopening it without a bound.
+#[cfg(windows)]
+pub fn edit_loaded(
+    path: &std::path::Path,
+    body: &str,
+    old: &str,
+    new: &str,
+) -> Result<Mutation, ApplyError> {
+    match count_overlapping(body, old) {
+        0 => Err(ApplyError::Request(format!(
+            "the replacement target was not found in {}",
+            path.display()
+        ))),
+        1 => Ok(Mutation::Write {
+            path: path.to_owned(),
+            content: body.replace(old, new),
+        }),
+        n => Err(ApplyError::Request(format!(
+            "{} has {n} occurrences of the replacement target. Pass a string that resolves to exactly one occurrence",
+            path.display()
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
