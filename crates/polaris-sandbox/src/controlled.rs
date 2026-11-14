@@ -210,12 +210,12 @@ mod windows_tests {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native {
     mod managed;
-    use super::capture::{Capture, LIMIT};
+    #[cfg(test)]
+    use super::capture::LIMIT;
+    use super::capture::{Capture, QUANTUM};
     use super::*;
     pub use managed::{ManagedStdio, ManagedStdioPipes};
-    #[cfg(test)]
-    use std::io::Read;
-    use std::io::{self, Write};
+    use std::io::{self, Read, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Stdio};

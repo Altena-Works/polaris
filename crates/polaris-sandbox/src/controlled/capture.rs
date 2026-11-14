@@ -3,7 +3,7 @@
 use std::io::{self, Read};
 pub(crate) const LIMIT: usize = 256 * 1024;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-const QUANTUM: usize = 64 * 1024;
+pub(crate) const QUANTUM: usize = 64 * 1024;
 #[derive(Default)]
 pub(crate) struct Capture {
     pub(crate) bytes: Vec<u8>,
