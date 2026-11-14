@@ -45,9 +45,13 @@
 //!   `Ok(Outcome)`) for it. This is coverage of what could be confirmed on
 //!   real hardware, not a claim of completeness.
 
+#[cfg(not(windows))]
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+#[cfg(any(not(windows), test))]
+use std::process::Command;
+#[cfg(not(windows))]
+use std::process::Stdio;
 
 use crate::SandboxError;
 use crate::policy::SandboxPolicy;
@@ -60,6 +64,7 @@ pub struct Outcome {
 }
 
 /// Windows has no native confinement owner yet, including for broker requests.
+#[cfg(not(windows))]
 pub(crate) fn require_supported_platform() -> Result<(), SandboxError> {
     if cfg!(windows) {
         return Err(SandboxError::UnsupportedPlatform);
@@ -69,6 +74,7 @@ pub(crate) fn require_supported_platform() -> Result<(), SandboxError> {
 
 /// Launches `program` under confinement. If `stdin` is given, it's streamed
 /// into the child's standard input.
+#[cfg(not(windows))]
 pub fn run_confined(
     policy: &SandboxPolicy,
     program: &Path,
@@ -83,6 +89,7 @@ pub fn run_confined(
 /// Executes through an explicitly supplied broker configuration when present.
 /// Keeping this separate from `run_confined` makes the protocol testable
 /// without changing process-global environment variables.
+#[cfg(not(windows))]
 pub(crate) fn run_confined_with_broker(
     policy: &SandboxPolicy,
     program: &Path,
@@ -188,6 +195,53 @@ pub(crate) fn run_confined_with_broker(
     })
 }
 
+#[cfg(windows)]
+pub fn run_confined(
+    policy: &SandboxPolicy,
+    program: &Path,
+    args: &[String],
+    stdin: Option<&str>,
+) -> Result<Outcome, SandboxError> {
+    run_confined_with_broker(policy, program, args, stdin, None)
+}
+
+#[cfg(windows)]
+pub(crate) fn run_confined_with_broker(
+    policy: &SandboxPolicy,
+    program: &Path,
+    args: &[String],
+    stdin: Option<&str>,
+    broker: Option<&crate::broker::BrokerConfig>,
+) -> Result<Outcome, SandboxError> {
+    if policy.mode() != crate::SandboxMode::FullAccess || policy.isolated_boundary().is_some() {
+        return Err(SandboxError::UnsupportedPlatform);
+    }
+    crate::windows::preflight()?;
+    if broker.is_some() {
+        return Err(SandboxError::NotEnforced(
+            "Windows execution does not support broker v1".into(),
+        ));
+    }
+    let outcome = crate::run_confined_controlled(policy, program, args, stdin, || false)?;
+    if outcome.pending.is_some() || outcome.end != crate::ControlledEnd::Exited {
+        return Err(SandboxError::Io(std::io::Error::other(
+            "Windows process tree cleanup unconfirmed",
+        )));
+    }
+    if let Some(problem) = outcome.problem {
+        return Err(SandboxError::Io(std::io::Error::other(problem)));
+    }
+    Ok(Outcome {
+        status: outcome
+            .status
+            .and_then(|status| status.code())
+            .unwrap_or(-1),
+        stdout: outcome.stdout,
+        stderr: outcome.stderr,
+    })
+}
+
+#[cfg(any(not(windows), test))]
 pub(crate) fn build_command(
     policy: &SandboxPolicy,
     program: &Path,
@@ -281,7 +335,10 @@ fn build_native_command(
     Ok(cmd)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    not(any(target_os = "macos", target_os = "linux")),
+    any(not(windows), test)
+))]
 fn build_native_command(
     _policy: &SandboxPolicy,
     _program: &Path,
@@ -300,6 +357,7 @@ fn build_native_command(
 /// FD restriction failures use a distinct sentinel on both native platforms.
 /// Linux Landlock has its own sentinel; macOS profile application is still
 /// classified from sandbox-exec's output after launch.
+#[cfg(not(windows))]
 pub(crate) fn classify_spawn_error(e: std::io::Error) -> SandboxError {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if e.raw_os_error() == Some(crate::child_fds::FAILURE_ERRNO) {
@@ -374,7 +432,7 @@ pub(crate) fn classify_apply_failure(
 /// `pre_exec` has already succeeded, meaning landlock's `FullyEnforced` is
 /// already confirmed). Whatever the child does from here on is the
 /// child's own result, not a confinement failure.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn classify_apply_failure(
     _status: &std::process::ExitStatus,
     _stdout: &str,
@@ -391,8 +449,11 @@ mod windows_tests {
     #[test]
     fn windows_sandbox_unavailable_before_command_preparation() {
         let program = Path::new("polaris-unavailable-fixture.exe");
-        for mode in [SandboxMode::ReadOnly, SandboxMode::FullAccess] {
-            let policy = SandboxPolicy::new(mode, &[]).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        for policy in [
+            SandboxPolicy::new(SandboxMode::ReadOnly, &[]).unwrap(),
+            SandboxPolicy::new(SandboxMode::WorkspaceWrite, &[root.path().to_owned()]).unwrap(),
+        ] {
             assert!(matches!(
                 build_command(&policy, program, &[]),
                 Err(SandboxError::UnsupportedPlatform)

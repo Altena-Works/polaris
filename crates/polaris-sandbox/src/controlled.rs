@@ -7,6 +7,9 @@ use crate::{SandboxError, SandboxPolicy};
 use std::path::Path;
 use std::process::ExitStatus;
 
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub(crate) mod capture;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlledEnd {
     Exited,
@@ -73,6 +76,7 @@ pub fn run_confined_controlled_authorized(
     )
 }
 
+#[cfg(not(windows))]
 fn run_confined_controlled_authorized_in_dir(
     policy: &SandboxPolicy,
     program: &Path,
@@ -112,16 +116,32 @@ fn run_confined_controlled_authorized_in_dir(
     }
 }
 
+#[cfg(windows)]
+fn run_confined_controlled_authorized_in_dir(
+    policy: &SandboxPolicy,
+    program: &Path,
+    args: &[String],
+    stdin: Option<&str>,
+    cwd: Option<&Path>,
+    cancelled: impl FnMut() -> bool,
+    authorized: impl FnMut() -> bool,
+) -> Result<ControlledOutcome, SandboxError> {
+    crate::windows::run_authorized(policy, program, args, stdin, cwd, cancelled, authorized)
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use native::{
     ManagedStdio, ManagedStdioPipes, PendingCleanup, take_pending_cleanup_for,
     take_pending_cleanups,
 };
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+pub use crate::windows::{PendingCleanup, take_pending_cleanup_for, take_pending_cleanups};
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 #[derive(Debug)]
 pub struct PendingCleanup;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 impl PendingCleanup {
     pub fn child_id(&self) -> Option<u32> {
         None
@@ -136,11 +156,11 @@ impl PendingCleanup {
         self.try_reap()
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn take_pending_cleanups() -> Vec<PendingCleanup> {
     Vec::new()
 }
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn take_pending_cleanup_for(_child_id: u32) -> Option<PendingCleanup> {
     None
 }
@@ -152,7 +172,7 @@ mod windows_tests {
 
     #[test]
     fn windows_sandbox_unavailable_before_control_callbacks() {
-        let policy = SandboxPolicy::new(SandboxMode::FullAccess, &[]).unwrap();
+        let policy = SandboxPolicy::new(SandboxMode::ReadOnly, &[]).unwrap();
         let program = Path::new("polaris-unavailable-fixture.exe");
         let cwd = Path::new("polaris-missing-fixture-directory");
         let cancelled = || panic!("cancellation callback ran without confinement");
@@ -190,9 +210,12 @@ mod windows_tests {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native {
     mod managed;
+    use super::capture::{Capture, LIMIT};
     use super::*;
     pub use managed::{ManagedStdio, ManagedStdioPipes};
-    use std::io::{self, Read, Write};
+    #[cfg(test)]
+    use std::io::Read;
+    use std::io::{self, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Stdio};
@@ -200,8 +223,6 @@ mod native {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    const LIMIT: usize = 256 * 1024;
-    const QUANTUM: usize = 64 * 1024;
     const TICK: Duration = Duration::from_millis(20);
     pub(super) struct Timing {
         term: Duration,
@@ -430,55 +451,6 @@ mod native {
         }
         Ok(())
     }
-    #[derive(Default)]
-    struct Capture {
-        bytes: Vec<u8>,
-        truncated: bool,
-        eof: bool,
-    }
-    impl Capture {
-        fn text(&mut self) -> String {
-            let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
-            if text.len() > LIMIT {
-                let mut end = LIMIT;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                text.truncate(end);
-                // Do not retain the replacement-expanded allocation either.
-                text.shrink_to_fit();
-                self.truncated = true;
-            }
-            text
-        }
-        fn drain(&mut self, stream: &mut Option<impl Read>) -> io::Result<()> {
-            let Some(reader) = stream.as_mut() else {
-                return Ok(());
-            };
-            let mut buf = [0; 8192];
-            let mut count = 0;
-            while count < QUANTUM {
-                match reader.read(&mut buf) {
-                    Ok(0) => {
-                        self.eof = true;
-                        *stream = None;
-                        break;
-                    }
-                    Ok(n) => {
-                        count += n;
-                        let keep = n.min(LIMIT - self.bytes.len());
-                        self.bytes.extend_from_slice(&buf[..keep]);
-                        self.truncated |= keep != n;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(())
-        }
-    }
-
     #[cfg(test)]
     fn run(
         policy: &SandboxPolicy,

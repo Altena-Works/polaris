@@ -5,6 +5,7 @@
 //! Isolated children receive only fixed values and registered scratch paths.
 
 use std::ffi::{OsStr, OsString};
+#[cfg(any(not(windows), test))]
 use std::process::Command;
 
 const ALLOWED: &[&str] = &[
@@ -55,6 +56,88 @@ fn select(mut lookup: impl FnMut(&str) -> Option<OsString>) -> Vec<(&'static str
         .collect()
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_block() -> std::io::Result<Vec<u16>> {
+    windows_block_with(|name| std::env::var_os(OsStr::new(name)))
+}
+
+#[cfg(windows)]
+fn windows_block_with(
+    mut lookup: impl FnMut(&str) -> Option<OsString>,
+) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    // Explicit lookups only: no enumeration of host credentials or startup hooks.
+    let mut entries = select(&mut lookup);
+    for name in [
+        "SystemRoot",
+        "windir",
+        "PATHEXT",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "OS",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(value) = lookup(name) {
+            entries.push((name, value));
+        }
+    }
+    entries.sort_by_key(|(name, _)| name.to_ascii_uppercase());
+    let mut block = Vec::new();
+    for (name, value) in entries {
+        let value: Vec<u16> = value.encode_wide().collect();
+        if value.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "NUL in child environment",
+            ));
+        }
+        block.extend(name.encode_utf16());
+        block.push(b'=' as u16);
+        block.extend(value);
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    #[test]
+    fn windows_block_is_sorted_filtered_and_double_terminated() {
+        let mut asked = Vec::new();
+        let block = windows_block_with(|name| {
+            asked.push(name.to_owned());
+            match name {
+                "PATH" => Some("C:\\tools".into()),
+                "SystemRoot" => Some("C:\\Windows".into()),
+                "TEMP" => Some("C:\\fixture\\日本語".into()),
+                _ => None,
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            String::from_utf16(&block).unwrap(),
+            "PATH=C:\\tools\0SystemRoot=C:\\Windows\0TEMP=C:\\fixture\\日本語\0\0"
+        );
+        assert!(
+            !asked
+                .iter()
+                .any(|name| name.contains("TOKEN") || name == "BASH_ENV" || name == "NODE_OPTIONS")
+        );
+        assert_eq!(windows_block_with(|_| None).unwrap(), [0, 0]);
+        assert!(
+            windows_block_with(|name| (name == "PATH").then(|| OsString::from("bad\0value")))
+                .is_err()
+        );
+    }
+}
+
+#[cfg(any(not(windows), test))]
 pub(crate) fn apply(
     policy: &crate::SandboxPolicy,
     command: &mut Command,
@@ -62,6 +145,7 @@ pub(crate) fn apply(
     apply_policy_with(policy, command, |name| std::env::var_os(OsStr::new(name)))
 }
 
+#[cfg(any(not(windows), test))]
 fn apply_policy_with(
     policy: &crate::SandboxPolicy,
     command: &mut Command,
@@ -131,6 +215,7 @@ fn apply_policy_with(
     Ok(())
 }
 
+#[cfg(any(not(windows), test))]
 fn apply_with(command: &mut Command, lookup: impl FnMut(&str) -> Option<OsString>) {
     command.env_clear().envs(select(lookup));
 }

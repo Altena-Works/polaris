@@ -4,6 +4,7 @@
 //! the policy and the normalized writable roots, and merely hands them off
 //! to platform-specific mechanisms.
 
+#[cfg_attr(windows, path = "windows/broker.rs")]
 mod broker;
 mod child_environment;
 mod child_fds;
@@ -12,6 +13,9 @@ mod controlled;
 pub mod helper;
 pub mod policy;
 pub mod stage;
+
+#[cfg(windows)]
+pub mod windows;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
