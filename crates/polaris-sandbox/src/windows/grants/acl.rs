@@ -176,12 +176,27 @@ fn sid_bytes(sid: PSID) -> io::Result<Vec<u8>> {
     Ok(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), length) }.to_vec())
 }
 pub(super) fn read(handle: &WindowsDirectorySecurity) -> io::Result<Descriptor> {
-    handle.revalidate().map_err(protection)?;
+    read_native(handle.as_raw_handle(), || {
+        handle.revalidate().map_err(protection)
+    })
+}
+pub(super) fn read_file(
+    file: &polaris_auth::protection::WindowsPinnedFile,
+) -> io::Result<Descriptor> {
+    read_native(file.as_raw_handle(), || {
+        file.revalidate().map_err(protection)
+    })
+}
+fn read_native(
+    raw: windows_sys::Win32::Foundation::HANDLE,
+    revalidate: impl Fn() -> io::Result<()>,
+) -> io::Result<Descriptor> {
+    revalidate()?;
     let (mut owner, mut group, mut dacl, mut descriptor) =
         (null_mut(), null_mut(), null_mut(), null_mut());
     let result = unsafe {
         GetSecurityInfo(
-            handle.as_raw_handle(),
+            raw,
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
@@ -242,7 +257,7 @@ pub(super) fn read(handle: &WindowsDirectorySecurity) -> io::Result<Descriptor> 
         aces,
     };
     value.validate()?;
-    handle.revalidate().map_err(protection)?;
+    revalidate()?;
     drop(allocation);
     Ok(value)
 }

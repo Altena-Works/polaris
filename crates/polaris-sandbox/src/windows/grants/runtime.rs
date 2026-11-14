@@ -268,6 +268,22 @@ fn check_ready(journal: &GrantJournal, profile: &BoundProfile, ids: &[String]) -
     Ok(())
 }
 impl ExecutionPermit {
+    pub fn require_readable_root(&self, pin: &WindowsPinnedDirectory) -> io::Result<()> {
+        let owner = super::super::lock(&self.0.journal);
+        check_ready(&owner, &self.0.profile, &self.0.ids)?;
+        pin.revalidate().map_err(protection)?;
+        let root = key(pin.identity())?;
+        if !self.0.ids.iter().any(|id| {
+            owner.journal.grants.get(id).is_some_and(|entry| {
+                entry.root == root
+                    && entry.right == Right::ReadExecute
+                    && entry.state == GrantState::Applied
+            })
+        }) {
+            return Err(invalid("Helper RX grant is absent from execution permit"));
+        }
+        Ok(())
+    }
     pub fn profile(&self) -> &BoundProfile {
         &self.0.profile
     }

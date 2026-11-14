@@ -94,6 +94,8 @@ pub mod turn_memory;
 pub mod verification;
 #[cfg(windows)]
 mod windows_fs;
+#[cfg(windows)]
+pub mod windows_helper_host;
 pub mod workflow;
 pub mod workflow_artifact_store;
 

@@ -410,6 +410,7 @@ struct Owned {
     _profile_environment: Option<profiles::ProfileEnvironment>,
     _profile_job: Option<profiles::ProfileJobLease>,
     runtime: Option<grants::RuntimeLease>,
+    _helper: Option<HelperLaunch>,
 }
 impl Owned {
     fn problem(&mut self, error: impl std::fmt::Display) {
@@ -575,6 +576,7 @@ pub(crate) fn run_authorized(
             cwd,
             profile: None,
             permit: None,
+            helper: None,
         },
         cancelled,
         authorized,
@@ -601,6 +603,7 @@ pub fn run_profile_controlled(
             cwd: Some(cwd.unwrap_or(profile.canonical_root())),
             profile: Some(profile.clone()),
             permit: Some(permit),
+            helper: None,
         },
         cancelled,
         authorized,
@@ -624,6 +627,7 @@ fn run_profile_fixture(
             cwd: Some(cwd.unwrap_or(profile.canonical_root())),
             profile: Some(profile.clone()),
             permit: None,
+            helper: None,
         },
         cancelled,
         authorized,
@@ -636,6 +640,62 @@ struct RunSpec<'a> {
     cwd: Option<&'a Path>,
     profile: Option<profiles::BoundProfile>,
     permit: Option<&'a grants::ExecutionPermit>,
+    helper: Option<HelperLaunch>,
+}
+pub trait HostHelperGuard: Send + Sync {
+    fn verify(&self) -> io::Result<()>;
+}
+pub struct HelperLaunch {
+    pub image: std::sync::Arc<helper::HelperImage>,
+    pub root: polaris_auth::protection::WindowsPinnedDirectory,
+    pub owner: std::sync::Arc<dyn HostHelperGuard>,
+}
+pub fn host_preflight() -> Result<(), SandboxError> {
+    preflight()
+}
+pub fn run_helper_controlled(
+    launch: HelperLaunch,
+    permit: Option<&grants::ExecutionPermit>,
+    policy: &SandboxPolicy,
+    input: &str,
+    cancelled: impl FnMut() -> bool,
+    authorized: impl FnMut() -> bool,
+) -> Result<ControlledOutcome, SandboxError> {
+    if policy.isolated_boundary().is_some() {
+        return Err(SandboxError::UnsupportedPlatform);
+    }
+    match (permit, policy.mode()) {
+        (Some(permit), mode)
+            if mode != SandboxMode::FullAccess
+                && profiles::ProfileMode::from_sandbox(mode)
+                    .is_ok_and(|mode| mode == permit.profile().mode()) => {}
+        (None, SandboxMode::FullAccess) => {}
+        _ => {
+            return Err(SandboxError::NotEnforced(
+                "Helper execution policy differs".into(),
+            ));
+        }
+    }
+    let program = launch.image.path().to_owned();
+    let cwd = helper::canonical_directory(&launch.root).map_err(SandboxError::Io)?;
+    let args = [if permit.is_some() {
+        "--serve".to_owned()
+    } else {
+        "--serve-full-access".to_owned()
+    }];
+    run_native(
+        RunSpec {
+            program: &program,
+            args: &args,
+            stdin: Some(input),
+            cwd: Some(&cwd),
+            profile: permit.map(|p| p.profile().clone()),
+            permit,
+            helper: Some(launch),
+        },
+        cancelled,
+        authorized,
+    )
 }
 fn run_native(
     spec: RunSpec<'_>,
@@ -649,8 +709,17 @@ fn run_native(
         cwd,
         profile,
         permit,
+        helper,
     } = spec;
     preflight()?;
+    if let Some(helper) = &helper {
+        helper.owner.verify()?;
+        helper.image.verify()?;
+        helper
+            .root
+            .revalidate()
+            .map_err(|_| SandboxError::NotEnforced("Helper root changed".into()))?;
+    }
     if crate::broker::from_environment()?.is_some() {
         return Err(SandboxError::NotEnforced(
             "Windows controlled execution does not support broker v1".into(),
@@ -725,6 +794,14 @@ fn run_native(
             "execution authorization expired before Windows spawn".into(),
         ));
     }
+    if let Some(helper) = &helper {
+        helper.owner.verify()?;
+        helper.image.verify()?;
+        helper
+            .root
+            .revalidate()
+            .map_err(|_| SandboxError::NotEnforced("Helper root changed before spawn".into()))?;
+    }
     let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -781,6 +858,7 @@ fn run_native(
             _profile_environment: profile_environment,
             _profile_job: profile_job,
             runtime,
+            _helper: helper,
         }),
     };
     drop(primary);

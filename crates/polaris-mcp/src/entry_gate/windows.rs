@@ -1,16 +1,17 @@
 //! Process-lifetime Windows legacy admission; V2 migration remains refused.
 pub use polaris_tools::entry_kernel::WindowsEntryError;
 use polaris_tools::entry_kernel::WindowsLegacyEntryKernel;
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 pub struct WindowsProductionEntryLease {
-    kernel: WindowsLegacyEntryKernel,
+    kernel: Arc<WindowsLegacyEntryKernel>,
 }
 
 impl WindowsProductionEntryLease {
     pub fn enter_current() -> Result<Self, WindowsEntryError> {
         Ok(Self {
-            kernel: WindowsLegacyEntryKernel::enter_current()?,
+            kernel: Arc::new(WindowsLegacyEntryKernel::enter_current()?),
         })
     }
 
@@ -42,4 +43,9 @@ pub fn verify_current_entry() -> Result<(), WindowsEntryError> {
         .get()
         .ok_or(WindowsEntryError::Identity)?
         .verify()
+}
+pub fn retained_current_kernel() -> Result<Arc<WindowsLegacyEntryKernel>, WindowsEntryError> {
+    let entry = CURRENT_ENTRY.get().ok_or(WindowsEntryError::Identity)?;
+    entry.verify()?;
+    Ok(entry.kernel.clone())
 }

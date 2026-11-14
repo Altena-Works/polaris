@@ -47,6 +47,10 @@ pub struct WindowsLegacyEntryKernel {
 }
 
 impl WindowsLegacyEntryKernel {
+    #[cfg(test)]
+    pub(crate) fn enter_fixture(home: &Path, image: &Path) -> Result<Self, WindowsEntryError> {
+        Self::enter_paths(home, image)
+    }
     /// Production callers cannot supply argv, environment or a fixture as home.
     pub fn enter_current() -> Result<Self, WindowsEntryError> {
         let home = trusted_windows_user_home().map_err(|_| WindowsEntryError::Home)?;

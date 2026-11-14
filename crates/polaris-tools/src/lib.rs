@@ -22,6 +22,8 @@ mod schema_validate;
 pub mod skill;
 #[cfg(windows)]
 pub mod windows_helper;
+#[cfg(windows)]
+pub mod windows_helper_host;
 pub mod write;
 
 pub use schema_validate::{McpSchema, McpSchemaError, validate};

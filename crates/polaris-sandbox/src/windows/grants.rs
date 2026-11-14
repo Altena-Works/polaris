@@ -44,7 +44,7 @@ fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-fn operation_id() -> io::Result<String> {
+pub(super) fn operation_id() -> io::Result<String> {
     let mut guid = windows_sys::core::GUID::from_u128(0);
     let result = unsafe { windows_sys::Win32::System::Com::CoCreateGuid(&mut guid) };
     if result < 0 {
@@ -648,7 +648,7 @@ impl GrantJournal {
         .map_err(enforced)
     }
 }
-fn path_contains(root: &Path, path: &Path) -> bool {
+pub(super) fn path_contains(root: &Path, path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     let root: Vec<_> = root.as_os_str().encode_wide().collect();
     let path: Vec<_> = path.as_os_str().encode_wide().collect();
@@ -668,6 +668,49 @@ fn path_contains(root: &Path, path: &Path) -> bool {
             1,
         ) == windows_sys::Win32::Globalization::CSTR_EQUAL
     }
+}
+pub(super) fn validate_stage_access(
+    anchor: &WindowsPinnedDirectory,
+    directory: &WindowsPinnedDirectory,
+    file: &polaris_auth::protection::WindowsPinnedFile,
+) -> io::Result<()> {
+    let owner = acl::read(&anchor.open_security().map_err(protection)?)?.owner;
+    let directory_descriptor = acl::read(&directory.open_security().map_err(protection)?)?;
+    if directory_descriptor.control & 0x1000 == 0 {
+        return Err(invalid("Staged helper directory must protect its DACL"));
+    }
+    let file_descriptor = acl::read_file(file)?;
+    if file_descriptor.control & 0x1000 != 0 {
+        return Err(invalid(
+            "Staged helper image must accept inherited RX grants",
+        ));
+    }
+    for descriptor in [directory_descriptor, file_descriptor] {
+        if descriptor.owner != owner {
+            return Err(invalid("Staged helper owner differs"));
+        }
+        let mut trusted = std::collections::BTreeSet::new();
+        for ace in &descriptor.aces {
+            let sid = acl::sid_text(&ace[8..])?;
+            let mask = u32::from_le_bytes(ace[4..8].try_into().expect("ACE mask"));
+            if ace[0] != 0 || ace[1] & !0x13 != 0 {
+                return Err(invalid("Unsupported staged helper ACE"));
+            }
+            if ace[8..] == owner || sid == "S-1-5-18" || sid == "S-1-5-32-544" {
+                if mask != 0x001f_01ff || !trusted.insert(sid) {
+                    return Err(invalid("Staged helper trusted rights differ"));
+                }
+            } else if !sid.starts_with("S-1-15-2-") || mask != acl::READ_EXECUTE {
+                return Err(invalid(
+                    "Staged helper grants unexpected write/access rights",
+                ));
+            }
+        }
+        if trusted.len() != 3 {
+            return Err(invalid("Staged helper private principals missing"));
+        }
+    }
+    Ok(())
 }
 fn admit_target(pin: &WindowsPinnedDirectory, state: &Storage) -> io::Result<()> {
     if pin.identity() == state.identity() {

@@ -717,6 +717,10 @@ mod windows {
     }
 
     fn private_descriptor(user: &[u8]) -> Result<LocalAllocation, AuthError> {
+        descriptor_for(user, true)
+    }
+
+    fn descriptor_for(user: &[u8], protected: bool) -> Result<LocalAllocation, AuthError> {
         let mut text = null_mut();
         if unsafe { ConvertSidToStringSidW(user.as_ptr() as *mut c_void, &mut text) } == 0 {
             return Err(native_error());
@@ -735,7 +739,8 @@ mod windows {
         let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(text, length) })
             .map_err(|_| AuthError::Protection)?;
         // Token-derived SID and descriptor are never included in diagnostics.
-        let sddl = format!("O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)");
+        let protection = if protected { "P" } else { "" };
+        let sddl = format!("O:{sid}D:{protection}(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)");
         let sddl = wide(OsStr::new(&sddl))?;
         let mut descriptor = null_mut();
         if unsafe {
@@ -966,6 +971,31 @@ mod windows {
             Ok(file)
         }
 
+        /// Staged executable only: starts with the private principals while
+        /// accepting the later journaled RX directory ACE by inheritance.
+        /// Auth/state files continue using the protected create_file contract.
+        pub fn create_inheriting_staged_file(
+            &self,
+            name: &OsStr,
+        ) -> Result<WindowsPinnedFile, AuthError> {
+            self.revalidate()?;
+            let descriptor = descriptor_for(&self.user, false)?;
+            let file = WindowsPinnedFile::new(
+                &self.directory,
+                relative(
+                    &self.directory,
+                    name,
+                    false,
+                    true,
+                    STAGED_ACCESS,
+                    descriptor.0,
+                )?,
+            )?;
+            self.revalidate()?;
+            file.revalidate()?;
+            Ok(file)
+        }
+
         pub fn open_file(&self, name: &OsStr) -> Result<WindowsPinnedFile, AuthError> {
             self.revalidate()?;
             let mut file = self.directory.open_file(name)?;
@@ -1001,6 +1031,11 @@ mod windows {
         parent: WindowsPinnedDirectory,
         volume_guid: Vec<u16>,
         private_guard: Option<(WindowsPinnedDirectory, Vec<u8>)>,
+    }
+    impl AsRawHandle for WindowsPinnedFile {
+        fn as_raw_handle(&self) -> HANDLE {
+            self.handle.as_raw_handle()
+        }
     }
     impl WindowsPinnedFile {
         fn new(parent: &WindowsPinnedDirectory, handle: OwnedHandle) -> Result<Self, AuthError> {

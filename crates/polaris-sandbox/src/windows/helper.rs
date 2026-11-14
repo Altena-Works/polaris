@@ -33,6 +33,8 @@ pub struct ImageIdentity {
 pub struct HelperImage {
     file: WindowsPinnedFile,
     proof: ImageIdentity,
+    parent: WindowsPinnedDirectory,
+    path: PathBuf,
 }
 impl HelperImage {
     pub fn inspect(path: &Path) -> io::Result<Self> {
@@ -55,7 +57,12 @@ impl HelperImage {
             identity: file.identity(),
             sha256: Sha256::digest(&bytes).into(),
         };
-        Ok(Self { file, proof })
+        Ok(Self {
+            file,
+            proof,
+            parent,
+            path: path.to_owned(),
+        })
     }
     pub fn proof(&self) -> ImageIdentity {
         self.proof.clone()
@@ -63,6 +70,58 @@ impl HelperImage {
     pub fn verify(&self) -> io::Result<()> {
         self.file.revalidate().map_err(protected)
     }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn stage_bytes(&self) -> io::Result<Vec<u8>> {
+        let bytes = self.file.read_bytes(256 * 1024 * 1024).map_err(protected)?;
+        if <[u8; 32]>::from(Sha256::digest(&bytes)) != self.proof.sha256 {
+            return Err(invalid("Source helper hash changed"));
+        }
+        Ok(bytes)
+    }
+    pub fn verify_stage(&self, anchor: &WindowsPinnedDirectory) -> io::Result<()> {
+        self.verify()?;
+        super::grants::validate_stage_access(anchor, &self.parent, &self.file)
+    }
+}
+pub fn canonical_directory(pin: &WindowsPinnedDirectory) -> io::Result<PathBuf> {
+    profiles::canonical(pin).map(PathBuf::from)
+}
+pub fn directory_contains(root: &Path, path: &Path) -> bool {
+    super::grants::path_contains(root, path)
+}
+pub fn operation_nonce() -> io::Result<String> {
+    super::grants::operation_id()
+}
+pub fn trusted_local_app_data() -> io::Result<PathBuf> {
+    let mut pointer = null_mut();
+    let status = unsafe {
+        windows_sys::Win32::UI::Shell::SHGetKnownFolderPath(
+            &windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData,
+            0,
+            null_mut(),
+            &mut pointer,
+        )
+    };
+    let result = (|| {
+        if status < 0 || pointer.is_null() {
+            return Err(invalid("Trusted local application data unavailable"));
+        }
+        let n = (0..32768)
+            .find(|&i| unsafe { *pointer.add(i) } == 0)
+            .ok_or_else(|| invalid("Known folder exceeds bound"))?;
+        let value = String::from_utf16(unsafe { std::slice::from_raw_parts(pointer, n) })
+            .map_err(|_| invalid("Invalid known folder"))?;
+        let pin = WindowsPinnedDirectory::open_existing(Path::new(&value)).map_err(protected)?;
+        canonical_directory(&pin)
+    })();
+    if !pointer.is_null() {
+        unsafe {
+            windows_sys::Win32::System::Com::CoTaskMemFree(pointer.cast());
+        }
+    }
+    result
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
