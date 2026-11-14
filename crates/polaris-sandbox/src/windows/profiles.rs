@@ -343,6 +343,7 @@ impl Ledger {
     }
 }
 pub(super) struct Storage {
+    pin: WindowsPinnedDirectory,
     directory: WindowsFamilyDirectory,
     _lock: WindowsFamilyFile,
     name: &'static str,
@@ -354,6 +355,20 @@ struct Activity {
     mutating: bool,
 }
 impl Storage {
+    pub(super) fn canonical(&self) -> io::Result<String> {
+        canonical(&self.pin)
+    }
+    pub(super) fn identity(&self) -> WindowsFileIdentity {
+        self.directory.identity()
+    }
+    pub(super) fn inspect(path: &Path, name: &str) -> io::Result<Option<(Vec<u8>, Version)>> {
+        let directory = match WindowsFamilyDirectory::open_existing(path) {
+            Ok(directory) => directory,
+            Err(AuthError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(protection(e)),
+        };
+        Self::read_bound(&directory, name)
+    }
     fn open(path: &Path) -> io::Result<Self> {
         Self::open_named(path, LEDGER, LOCK)
     }
@@ -379,6 +394,7 @@ impl Storage {
             .map_err(|e| invalid(&format!("Profile ledger owner is busy: {e}")))?;
         directory.revalidate().map_err(protection)?;
         Ok(Self {
+            pin: WindowsPinnedDirectory::open_existing(path).map_err(protection)?,
             directory,
             _lock: lock,
             name,
@@ -388,7 +404,14 @@ impl Storage {
     pub(super) fn read(&self) -> io::Result<Option<(Vec<u8>, Version)>> {
         self.directory.revalidate().map_err(protection)?;
         self._lock.version()?;
-        let mut file = match self.directory.open_mutable_file(OsStr::new(self.name)) {
+        Self::read_bound(&self.directory, self.name)
+    }
+    fn read_bound(
+        directory: &WindowsFamilyDirectory,
+        name: &str,
+    ) -> io::Result<Option<(Vec<u8>, Version)>> {
+        directory.revalidate().map_err(protection)?;
+        let mut file = match directory.open_mutable_file(OsStr::new(name)) {
             Ok(file) => file,
             Err(AuthError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(protection(e)),
@@ -402,7 +425,7 @@ impl Storage {
         if bytes.len() as u64 != version.1 || file.version()? != version {
             return Err(invalid("Profile ledger changed while reading"));
         }
-        self.directory.revalidate().map_err(protection)?;
+        directory.revalidate().map_err(protection)?;
         Ok(Some((bytes, version)))
     }
     pub(super) fn publish<T: Serialize>(
@@ -451,6 +474,122 @@ pub struct ProfileLedger {
     namespace: Namespace,
 }
 impl ProfileLedger {
+    pub fn resolve(&self, binding: &ProfileBinding) -> Result<BoundProfile, SandboxError> {
+        (|| -> io::Result<BoundProfile> {
+            if self.storage.read()? != self.snapshot {
+                return Err(invalid("Profile ledger generation changed"));
+            }
+            let record = self
+                .ledger
+                .profiles
+                .get(&binding.name)
+                .ok_or_else(|| invalid("Unknown profile binding"))?;
+            if record.state != State::Bound {
+                return Err(invalid("Profile is not bound"));
+            }
+            let bound = self.bind(
+                Root::open(Path::new(&record.canonical_root))?,
+                record.clone(),
+            )?;
+            if bound.binding()? != *binding {
+                return Err(invalid("Stored profile generation differs"));
+            }
+            Ok(bound)
+        })()
+        .map_err(enforced)
+    }
+    pub fn delete_unreferenced(
+        &mut self,
+        binding: &ProfileBinding,
+        journal: &super::grants::GrantJournal,
+    ) -> Result<(), SandboxError> {
+        preflight()?;
+        (|| -> io::Result<()> {
+            if Arc::strong_count(&self.storage) != 1
+                || self.storage.identity() != journal.state_identity()
+            {
+                return Err(invalid(
+                    "Profile still leased or journal belongs to another state",
+                ));
+            }
+            journal.require_profile_unused(binding)?;
+            if self.storage.read()? != self.snapshot {
+                return Err(invalid("Profile ledger changed before deletion"));
+            }
+            let mut row = self
+                .ledger
+                .profiles
+                .get(&binding.name)
+                .cloned()
+                .ok_or_else(|| invalid("Unknown profile"))?;
+            if row.mode != binding.mode
+                || row.root_digest != binding.root_digest
+                || row.root_identity != binding.root_identity
+                || row.sid != binding.sid
+                || row.folder.as_ref().map(|folder| folder.identity)
+                    != Some(binding.folder_identity)
+                || Sid::derive(&row.name)?.text()? != row.sid
+            {
+                return Err(invalid("Profile deletion binding differs"));
+            }
+            match row.state {
+                State::Bound => {
+                    let bound = self.resolve(binding).map_err(|e| invalid(&e.to_string()))?;
+                    bound.verify()?;
+                    drop(bound);
+                    row.state = State::Deleting;
+                    self.ledger.profiles.insert(row.name.clone(), row.clone());
+                    self.save()?;
+                }
+                State::Deleting => {
+                    let root = Root::open(Path::new(&row.canonical_root))?;
+                    if root.pin.identity() != row.root_identity
+                        || root.canonical != row.canonical_root
+                    {
+                        return Err(invalid("Deleting profile root changed"));
+                    }
+                }
+                State::Deleted => return Ok(()),
+                State::Creating => {
+                    return Err(invalid(
+                        "Unconfirmed profile creation cannot authorize deletion",
+                    ));
+                }
+            }
+            match folder(&row.sid) {
+                Ok((path, pin)) => {
+                    if row.folder.as_ref()
+                        != Some(&Folder {
+                            path,
+                            identity: pin.identity(),
+                        })
+                    {
+                        return Err(invalid("Deleting profile generation changed"));
+                    }
+                }
+                // Folder loss is not proof that OS registration was removed.
+                // Retain Deleting and never delete an unknown generation by name.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(invalid(
+                        "Deleting profile folder is absent; cleanup remains unconfirmed",
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+            let name = wide(OsStr::new(&row.name))?;
+            hresult(unsafe {
+                windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile(name.as_ptr())
+            })?;
+            match folder(&row.sid) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => return Err(invalid("Profile deletion is unconfirmed")),
+            }
+            row.state = State::Deleted;
+            self.ledger.profiles.insert(row.name.clone(), row);
+            self.save()
+        })()
+        .map_err(enforced)
+    }
     pub fn open(state_directory: &Path) -> Result<Self, SandboxError> {
         preflight()?; // Before lock creation, Prepared intent, profile or ACL changes.
         Self::open_inner(state_directory, Namespace::Product).map_err(enforced)
@@ -626,6 +765,9 @@ pub struct ProfileBinding {
     pub folder_identity: WindowsFileIdentity,
 }
 impl BoundProfile {
+    pub(super) fn state_identity(&self) -> WindowsFileIdentity {
+        self.0.storage.identity()
+    }
     pub(super) fn begin_mutation(&self) -> io::Result<ProfileMutation> {
         self.verify()?;
         let mut activity = super::lock(&self.0.storage.activity);

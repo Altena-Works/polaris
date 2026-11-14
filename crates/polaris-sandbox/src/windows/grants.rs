@@ -1,6 +1,7 @@
-//! Durable exact DACL deltas. Runtime admission/CLI references are connected in
-//! the next M4-c cut; ordinary Windows execution remains gated meanwhile.
+//! Durable exact DACL deltas and job references. Ordinary Windows execution
+//! remains gated until the helper and native acceptance work is complete.
 mod acl;
+mod runtime;
 use super::{
     preflight,
     profiles::{BoundProfile, ProfileBinding, ProfileMode, Storage, Version},
@@ -9,6 +10,8 @@ use crate::SandboxError;
 use polaris_auth::protection::{
     WindowsDirectorySecurity, WindowsFileIdentity, WindowsPinnedDirectory,
 };
+pub use runtime::ExecutionPermit;
+pub(super) use runtime::{JobSecurity, RuntimeLease};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -132,6 +135,8 @@ struct Journal {
     schema_version: u32,
     roots: BTreeMap<String, Root>,
     grants: BTreeMap<String, Entry>,
+    #[serde(default)]
+    leases: BTreeMap<String, runtime::LeaseRecord>,
 }
 impl Journal {
     fn empty() -> Self {
@@ -139,9 +144,11 @@ impl Journal {
             schema_version: 1,
             roots: BTreeMap::new(),
             grants: BTreeMap::new(),
+            leases: BTreeMap::new(),
         }
     }
     fn validate(&self) -> io::Result<()> {
+        runtime::validate_leases(&self.leases, &self.grants)?;
         if self.schema_version != 1
             || self.grants.len() > MAX_GRANTS
             || self.roots.len() > MAX_GRANTS
@@ -263,6 +270,82 @@ pub struct GrantJournal {
     snapshot: Option<(Vec<u8>, Version)>,
 }
 impl GrantJournal {
+    pub fn inspect(state_directory: &Path) -> Result<Vec<GrantView>, SandboxError> {
+        (|| -> io::Result<Vec<GrantView>> {
+            let Some((bytes, _)) = Storage::inspect(state_directory, FILE)? else {
+                return Ok(Vec::new());
+            };
+            let journal: Journal = serde_json::from_slice(&bytes)?;
+            journal.validate()?;
+            Ok(journal
+                .grants
+                .values()
+                .map(|entry| GrantView {
+                    id: entry.id.clone(),
+                    root: journal.roots[&entry.root].path.clone(),
+                    state: entry.state,
+                })
+                .collect())
+        })()
+        .map_err(enforced)
+    }
+    pub fn binding_for(&self, id: &str) -> Result<ProfileBinding, SandboxError> {
+        self.verify().map_err(enforced)?;
+        self.journal
+            .grants
+            .get(id)
+            .map(|entry| entry.profile.clone())
+            .ok_or_else(|| enforced(invalid("Unknown grant ID")))
+    }
+    pub(super) fn state_identity(&self) -> WindowsFileIdentity {
+        self.storage.identity()
+    }
+    pub(super) fn require_profile_unused(&self, binding: &ProfileBinding) -> io::Result<()> {
+        self.verify()?;
+        if self
+            .journal
+            .grants
+            .values()
+            .any(|entry| entry.profile.name == binding.name && entry.state != GrantState::Revoked)
+            || self
+                .journal
+                .leases
+                .values()
+                .any(|entry| entry.profile.name == binding.name && !entry.closed)
+        {
+            return Err(invalid("Profile still referenced by grants or children"));
+        }
+        Ok(())
+    }
+    pub fn prepare_execution(
+        mut self,
+        profile: &BoundProfile,
+        ids: &[String],
+    ) -> Result<ExecutionPermit, SandboxError> {
+        preflight()?;
+        self.recover_execution_refs().map_err(enforced)?;
+        runtime::permit(self, profile, ids).map_err(enforced)
+    }
+    pub fn recover_execution_refs(&mut self) -> io::Result<()> {
+        self.verify()?;
+        let pending: Vec<_> = self
+            .journal
+            .leases
+            .values()
+            .filter(|entry| !entry.closed)
+            .cloned()
+            .collect();
+        for entry in pending {
+            runtime::recover(&entry)?;
+            self.journal
+                .leases
+                .get_mut(&entry.id)
+                .expect("known lease")
+                .closed = true;
+            self.save()?;
+        }
+        Ok(())
+    }
     pub fn open(state_directory: &Path) -> Result<Self, SandboxError> {
         preflight()?;
         Self::open_inner(state_directory).map_err(enforced)
@@ -330,9 +413,14 @@ impl GrantJournal {
         right: Right,
     ) -> io::Result<String> {
         preflight().map_err(|error| invalid(&error.to_string()))?;
+        self.recover_execution_refs()?;
         let _mutation = profile.begin_mutation()?;
         self.verify()?;
         let binding = profile.binding()?;
+        if profile.state_identity() != self.storage.identity() {
+            return Err(invalid("Profile and grant journal state differ"));
+        }
+        admit_target(pin, &self.storage)?;
         let root_key = key(pin.identity())?;
         if self.journal.pending(&root_key) {
             return Err(invalid(
@@ -439,6 +527,7 @@ impl GrantJournal {
     pub fn reconcile(&mut self, id: &str, profile: &BoundProfile) -> Result<(), SandboxError> {
         (|| -> io::Result<()> {
             preflight().map_err(|e| invalid(&e.to_string()))?;
+            self.recover_execution_refs()?;
             let _mutation = profile.begin_mutation()?;
             self.verify()?;
             let entry = self
@@ -518,6 +607,7 @@ impl GrantJournal {
     pub fn revoke(&mut self, id: &str, profile: &BoundProfile) -> Result<(), SandboxError> {
         (|| -> io::Result<()> {
             preflight().map_err(|error| invalid(&error.to_string()))?;
+            self.recover_execution_refs()?;
             let _mutation = profile.begin_mutation()?;
             self.verify()?;
             let mut entry = self
@@ -557,6 +647,83 @@ impl GrantJournal {
         })()
         .map_err(enforced)
     }
+}
+fn path_contains(root: &Path, path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let root: Vec<_> = root.as_os_str().encode_wide().collect();
+    let path: Vec<_> = path.as_os_str().encode_wide().collect();
+    let mut len = root.len();
+    while len > 0 && root[len - 1] == b'\\' as u16 {
+        len -= 1;
+    }
+    if len == 0 || path.len() < len || !(path.len() == len || path[len] == b'\\' as u16) {
+        return false;
+    }
+    unsafe {
+        windows_sys::Win32::Globalization::CompareStringOrdinal(
+            root.as_ptr(),
+            len as i32,
+            path.as_ptr(),
+            len as i32,
+            1,
+        ) == windows_sys::Win32::Globalization::CSTR_EQUAL
+    }
+}
+fn admit_target(pin: &WindowsPinnedDirectory, state: &Storage) -> io::Result<()> {
+    if pin.identity() == state.identity() {
+        return Err(invalid("Host state cannot be a grant target"));
+    }
+    let target = PathBuf::from(super::profiles::canonical(pin)?);
+    let state_path = PathBuf::from(state.canonical()?);
+    let home = polaris_auth::protection::trusted_windows_user_home()
+        .map_err(|_| invalid("Trusted host home unavailable before grant"))?;
+    let home_pin = WindowsPinnedDirectory::open_existing(&home).map_err(protection)?;
+    let home = PathBuf::from(super::profiles::canonical(&home_pin)?);
+    let exe_path = std::env::current_exe()?;
+    let exe_parent = exe_path
+        .parent()
+        .ok_or_else(|| invalid("Host image has no parent"))?;
+    let exe_pin = WindowsPinnedDirectory::open_existing(exe_parent).map_err(protection)?;
+    let exe = PathBuf::from(super::profiles::canonical(&exe_pin)?).join(
+        exe_path
+            .file_name()
+            .ok_or_else(|| invalid("Host image has no basename"))?,
+    );
+    admit_paths(&target, &state_path, &home, &exe)
+}
+fn admit_paths(target: &Path, state: &Path, home: &Path, exe: &Path) -> io::Result<()> {
+    if path_contains(state, target) || path_contains(target, state) {
+        return Err(invalid("Grant overlaps protected host state"));
+    }
+    // Construct lexical protected names beneath the pinned, canonical home.
+    // Never open/enumerate credential directories to decide this boundary.
+    for name in [
+        ".polaris",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".docker",
+        ".kube",
+        r".config\gcloud",
+        r"AppData\Roaming\gcloud",
+        r".cargo\credentials",
+        r".cargo\credentials.toml",
+        ".git-credentials",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+    ] {
+        let protected = home.join(name);
+        if path_contains(&protected, target) || path_contains(target, &protected) {
+            return Err(invalid(
+                "Grant overlaps protected host authentication/key namespace",
+            ));
+        }
+    }
+    if path_contains(target, exe) {
+        return Err(invalid("Grant contains the running host image"));
+    }
+    Ok(())
 }
 fn fail_point(_name: &str) -> io::Result<()> {
     #[cfg(test)]

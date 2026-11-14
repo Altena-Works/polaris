@@ -42,6 +42,8 @@ mod provider_startup;
 mod setting;
 mod spare;
 mod startup_selection;
+#[cfg(windows)]
+mod windows_grants;
 use startup_selection::{default_provider_name, selected_effort, selected_model};
 #[cfg(test)]
 mod strict_history_tests;
@@ -1258,6 +1260,9 @@ impl Args {
 
 #[derive(clap::Subcommand)]
 enum Command {
+    /// Inspect or revoke recorded Windows sandbox grants.
+    #[cfg(windows)]
+    WindowsGrants(windows_grants::Args),
     /// Plan or provision a fixed development environment without model calls.
     Env(env::Args),
     /// Inspect typed decider candidates and pinned profiles, or explicitly install local resources.
@@ -2603,6 +2608,8 @@ async fn main_with_args(mut args: Args) -> ExitCode {
         Some(Command::Setting(options)) => return setting::run(options),
         Some(Command::Compare(options)) => return compare::run(options),
         Some(Command::Handoff(options)) => return handoff::run(options),
+        #[cfg(windows)]
+        Some(Command::WindowsGrants(options)) => return windows_grants::run(options),
         Some(Command::Spare(options)) => return spare::run(options),
         Some(Command::Login) => {
             let store = match polaris_auth::store::default_path() {

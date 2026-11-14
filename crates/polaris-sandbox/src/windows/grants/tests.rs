@@ -2,6 +2,109 @@ use super::*;
 use polaris_auth::protection::WindowsPrivateRoot;
 
 #[test]
+fn windows_grant_unit_runtime_reference_rejects_unresolved_or_foreign_grants() {
+    let id = "a".repeat(32);
+    let lease_id = "b".repeat(32);
+    let mut journal = journal_with(entry(&id, 1, 10, descriptor()));
+    journal.grants.get_mut(&id).unwrap().state = GrantState::Applied;
+    let row = runtime::LeaseRecord {
+        id: lease_id.clone(),
+        job: format!("Local\\polaris.job.{lease_id}"),
+        owner_pid: 1,
+        owner_birth: 1,
+        owner_image: identity(3),
+        profile: binding(10),
+        grants: vec![id.clone()],
+        armed: true,
+        closed: false,
+    };
+    journal.leases.insert(lease_id.clone(), row.clone());
+    journal.validate().unwrap();
+    let mut bad = row.clone();
+    bad.grants.push(id.clone());
+    journal.leases.insert(lease_id.clone(), bad);
+    assert!(journal.validate().is_err());
+    let mut bad = row.clone();
+    bad.profile.folder_identity = identity(9);
+    journal.leases.insert(lease_id.clone(), bad);
+    assert!(journal.validate().is_err());
+    journal.leases.insert(lease_id.clone(), row.clone());
+    journal.grants.get_mut(&id).unwrap().state = GrantState::Prepared;
+    assert!(journal.validate().is_err());
+    journal.leases.get_mut(&lease_id).unwrap().closed = true;
+    journal.validate().unwrap();
+    journal.leases.get_mut(&lease_id).unwrap().owner_birth = 0;
+    assert!(journal.validate().is_err());
+}
+
+#[test]
+fn windows_grant_unit_inspect_missing_state_creates_nothing() {
+    let temp = fixture();
+    let path = temp.path().join("absent");
+    assert!(GrantJournal::inspect(&path).unwrap().is_empty());
+    assert!(!path.exists());
+    WindowsPrivateRoot::create_new(&path).unwrap();
+    assert!(GrantJournal::inspect(&path).unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+}
+
+#[test]
+fn windows_grant_unit_inspect_reads_committed_snapshot_without_taking_writer_lock() {
+    let temp = fixture();
+    let path = temp.path().join("state");
+    WindowsPrivateRoot::create_new(&path).unwrap();
+    let mut writer = GrantJournal::open_inner(&path).unwrap();
+    writer.journal = journal_with(entry(&"a".repeat(32), 1, 10, descriptor()));
+    writer.save().unwrap();
+    let before = std::fs::read(path.join(FILE)).unwrap();
+    assert!(GrantJournal::open_inner(&path).is_err());
+    let rows = GrantJournal::inspect(&path).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, GrantState::Prepared);
+    assert_eq!(std::fs::read(path.join(FILE)).unwrap(), before);
+    std::fs::write(path.join(FILE), b"{}").unwrap();
+    assert!(GrantJournal::inspect(&path).is_err());
+}
+
+#[test]
+fn windows_grant_unit_admission_path_comparison_uses_component_boundaries() {
+    let root = Path::new(r"\\?\D:\Host\State");
+    assert!(path_contains(root, Path::new(r"\\?\d:\host\STATE\child")));
+    assert!(path_contains(root, root));
+    assert!(!path_contains(root, Path::new(r"\\?\D:\Host\States")));
+    assert!(!path_contains(root, Path::new(r"\\?\E:\Host\State")));
+}
+
+#[test]
+fn windows_grant_unit_admission_refuses_host_keys_state_and_image_for_all_grants() {
+    let state = Path::new(r"\\?\D:\Users\User\.polaris\state");
+    let home = Path::new(r"\\?\D:\Users\User");
+    let exe = Path::new(r"\\?\D:\Host\bin\polaris.exe");
+    for denied in [
+        r"\\?\D:\Host",
+        r"\\?\D:\Host\bin",
+        r"\\?\D:\Users\User\.ssh",
+        r"\\?\D:\Users\User\.SSH\keys",
+        r"\\?\D:\Users\User",
+        r"\\?\D:\Users\User\.polaris",
+        r"\\?\D:\Users\User\.cargo",
+    ] {
+        assert!(
+            admit_paths(Path::new(denied), state, home, exe).is_err(),
+            "{denied}"
+        );
+    }
+    for allowed in [
+        r"\\?\D:\Project",
+        r"\\?\D:\Host\helper",
+        r"\\?\D:\Users\User\.cargo\bin",
+        r"\\?\D:\Users\User\.ssh-backup",
+    ] {
+        admit_paths(Path::new(allowed), state, home, exe).unwrap();
+    }
+}
+
+#[test]
 fn windows_grant_unit_outer_job_refuses_before_state_or_lock_creation() {
     if !super::super::current_process_in_job().unwrap() {
         return;

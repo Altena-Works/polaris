@@ -172,14 +172,29 @@ fn pipe(child_reads: bool) -> io::Result<(File, OwnedHandle)> {
         Ok((File::from(parent), child))
     }
 }
-fn new_job() -> io::Result<OwnedHandle> {
+fn new_job(name: Option<&str>) -> io::Result<OwnedHandle> {
+    let security = name.map(|_| grants::JobSecurity::new()).transpose()?;
+    let attributes = security.as_ref().map(grants::JobSecurity::attributes);
+    let name = name.map(|name| wide(OsStr::new(name))).transpose()?;
     // SAFETY: unnamed, non-inheritable job; all information buffers live through each call.
     unsafe {
-        let handle = CreateJobObjectW(null(), null());
+        let handle = CreateJobObjectW(
+            attributes.as_ref().map_or(null(), |a| a),
+            name.as_ref().map_or(null(), |n| n.as_ptr()),
+        );
+        let error = windows_sys::Win32::Foundation::GetLastError();
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
         let job = OwnedHandle::from_raw_handle(handle);
+        if name.is_some() && error == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
+            return Err(io::Error::other(
+                "Private job name collision; no existing job reused",
+            ));
+        }
+        if let Some(security) = &security {
+            security.verify(raw(&job))?;
+        }
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
         limits.BasicLimitInformation.LimitFlags = JOB_LIMITS;
         bool_result(SetInformationJobObject(
@@ -393,6 +408,7 @@ struct Owned {
     _profile: Option<profiles::BoundProfile>,
     _profile_environment: Option<profiles::ProfileEnvironment>,
     _profile_job: Option<profiles::ProfileJobLease>,
+    runtime: Option<grants::RuntimeLease>,
 }
 impl Owned {
     fn problem(&mut self, error: impl std::fmt::Display) {
@@ -490,6 +506,9 @@ impl PendingCleanup {
             return Ok(None);
         }
         owned.finish_workers();
+        if let Some(runtime) = &mut owned.runtime {
+            runtime.finish_confirmed()?;
+        }
         let status = owned.status;
         self.owned.take();
         Ok(status)
@@ -554,6 +573,7 @@ pub(crate) fn run_authorized(
             stdin,
             cwd,
             profile: None,
+            permit: None,
         },
         cancelled,
         authorized,
@@ -563,6 +583,30 @@ pub(crate) fn run_authorized(
 /// Host-owned profile path; root ACE admission is provided by the grant owner.
 /// Ordinary confined entry stays disabled until that owner/helper are connected.
 pub fn run_profile_controlled(
+    permit: &grants::ExecutionPermit,
+    program: &Path,
+    args: &[String],
+    stdin: Option<&str>,
+    cwd: Option<&Path>,
+    cancelled: impl FnMut() -> bool,
+    authorized: impl FnMut() -> bool,
+) -> Result<ControlledOutcome, SandboxError> {
+    let profile = permit.profile();
+    run_native(
+        RunSpec {
+            program,
+            args,
+            stdin,
+            cwd: Some(cwd.unwrap_or(profile.canonical_root())),
+            profile: Some(profile.clone()),
+            permit: Some(permit),
+        },
+        cancelled,
+        authorized,
+    )
+}
+#[cfg(test)]
+fn run_profile_fixture(
     profile: &profiles::BoundProfile,
     program: &Path,
     args: &[String],
@@ -578,6 +622,7 @@ pub fn run_profile_controlled(
             stdin,
             cwd: Some(cwd.unwrap_or(profile.canonical_root())),
             profile: Some(profile.clone()),
+            permit: None,
         },
         cancelled,
         authorized,
@@ -589,6 +634,7 @@ struct RunSpec<'a> {
     stdin: Option<&'a str>,
     cwd: Option<&'a Path>,
     profile: Option<profiles::BoundProfile>,
+    permit: Option<&'a grants::ExecutionPermit>,
 }
 fn run_native(
     spec: RunSpec<'_>,
@@ -601,6 +647,7 @@ fn run_native(
         stdin,
         cwd,
         profile,
+        permit,
     } = spec;
     preflight()?;
     if crate::broker::from_environment()?.is_some() {
@@ -639,8 +686,17 @@ fn run_native(
         .map_err(|e| {
             SandboxError::NotEnforced(format!("AppContainer job admission failed: {e}"))
         })?;
-    let job = new_job()
+    let mut runtime = permit
+        .map(grants::ExecutionPermit::begin)
+        .transpose()
+        .map_err(|e| SandboxError::NotEnforced(format!("Durable grant admission failed: {e}")))?;
+    let job = new_job(runtime.as_ref().map(|lease| lease.job.as_str()))
         .map_err(|e| SandboxError::NotEnforced(format!("Windows job setup failed: {e}")))?;
+    if let Some(runtime) = &mut runtime {
+        runtime
+            .arm()
+            .map_err(|e| SandboxError::NotEnforced(format!("Cannot persist armed job: {e}")))?;
+    }
     let spawn_lock = lock(&SPAWN_LOCK);
     let (input, child_input) = pipe(true)?;
     let (output, child_output) = pipe(false)?;
@@ -678,6 +734,9 @@ fn run_native(
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
     // SAFETY: all strings/buffers/attributes are live, only explicit stdio handles inherit;
     // JOB_LIST attaches atomically. Never spawn suspended then assign or retry unconfined.
+    if let Some(runtime) = &mut runtime {
+        runtime.launching();
+    }
     let created = unsafe {
         CreateProcessW(
             application.as_ptr(),
@@ -693,6 +752,9 @@ fn run_native(
         )
     };
     if created == 0 {
+        if let Some(runtime) = &mut runtime {
+            runtime.no_spawn();
+        }
         let error = io::Error::last_os_error();
         return Err(if profile.is_some() {
             SandboxError::NotEnforced(format!("AppContainer startup failed: {error}"))
@@ -717,6 +779,7 @@ fn run_native(
             _profile: profile,
             _profile_environment: profile_environment,
             _profile_job: profile_job,
+            runtime,
         }),
     };
     drop(primary);
@@ -753,6 +816,14 @@ fn run_native(
         };
         if complete {
             owned.finish_workers();
+            if let Some(runtime) = &mut owned.runtime
+                && let Err(error) = runtime.finish_confirmed()
+            {
+                owned.problem(error);
+                let mut outcome = owned.outcome(ControlledEnd::StopUnconfirmed);
+                outcome.pending = Some(pending);
+                return Ok(outcome);
+            }
             let outcome = owned.outcome(if was_cancelled {
                 ControlledEnd::Cancelled
             } else {

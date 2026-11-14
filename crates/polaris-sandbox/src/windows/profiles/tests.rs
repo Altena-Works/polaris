@@ -305,7 +305,7 @@ fn windows_profile_live_bind_reuse_process_environment_and_cleanup() {
     assert!(active_binding_refused);
     read.verify().unwrap();
     assert!(matches!(
-        super::super::run_profile_controlled(
+        super::super::run_profile_fixture(
             &read,
             Path::new(r"C:\polaris-missing-profile-fixture.exe"),
             &[],
@@ -343,7 +343,7 @@ fn windows_profile_live_bind_reuse_process_environment_and_cleanup() {
         PathBuf::from(OsString::from_wide(&system)).join(r"WindowsPowerShell\v1.0\powershell.exe");
     let script = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-ChildItem -LiteralPath $env:TEMP | Out-Null; $p=Join-Path $env:TEMP 'polaris-probe.txt'; [IO.File]::WriteAllText($p,'日本語'); [Console]::WriteLine([IO.File]::ReadAllText($p)); if($env:LOCALAPPDATA -eq $env:APPDATA){throw 'profile environment alias'}";
     let start = std::time::Instant::now();
-    let out = super::super::run_profile_controlled(
+    let out = super::super::run_profile_fixture(
         &read,
         &powershell,
         &[
