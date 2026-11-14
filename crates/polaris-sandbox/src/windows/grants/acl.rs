@@ -15,6 +15,10 @@ const CONTROL: u16 = SE_DACL_PRESENT
     | SE_DACL_AUTO_INHERITED
     | SE_DACL_AUTO_INHERIT_REQ
     | 3;
+/// Set by the OS automatic-inheritance model whenever SetSecurityInfo writes a
+/// DACL. It grants no access and no supported API clears it alone, so only a
+/// recorded transition may observe it newly set (see `landed`).
+pub(super) const AUTO_INHERITED: u16 = SE_DACL_AUTO_INHERITED;
 pub(super) const READ_EXECUTE: u32 = 0x0012_00a9;
 pub(super) const MODIFY: u32 = 0x0013_01bf;
 fn invalid(message: &str) -> io::Error {
@@ -104,6 +108,19 @@ impl Descriptor {
         after.validate()?;
         Ok(after)
     }
+    /// The same descriptor with only SE_DACL_AUTO_INHERITED set.
+    pub fn latched(&self) -> Self {
+        let mut value = self.clone();
+        value.control |= AUTO_INHERITED;
+        value
+    }
+    /// The only root shape whose native write/revoke round trip is measured:
+    /// a protected DACL without AUTO_INHERIT_REQ and with explicit ACEs only.
+    pub fn admissible(&self) -> bool {
+        self.control & SE_DACL_PROTECTED != 0
+            && self.control & SE_DACL_AUTO_INHERIT_REQ == 0
+            && self.aces.iter().all(|ace| ace[1] & 0x10 == 0)
+    }
     pub fn has_excess(&self, sid: &[u8], mask: u32) -> bool {
         self.aces.iter().any(|ace| {
             ace[0] == 0
@@ -132,6 +149,13 @@ impl Descriptor {
         }
         Ok(words)
     }
+}
+/// A recorded DACL write landed when the readback is exactly the recorded
+/// value, or that value with only SE_DACL_AUTO_INHERITED newly set. Every other
+/// byte, including the remaining control bits and the ACE order, stays exact.
+pub(super) fn landed(recorded: &Descriptor, observed: &Descriptor) -> bool {
+    observed == recorded
+        || (recorded.control & AUTO_INHERITED == 0 && *observed == recorded.latched())
 }
 pub(super) fn valid_sid(bytes: &[u8]) -> bool {
     bytes.len() >= 8
@@ -261,11 +285,13 @@ fn read_native(
     drop(allocation);
     Ok(value)
 }
+/// Write `after` over exactly `before` and return the observed descriptor,
+/// which `landed` has accepted as `after`.
 pub(super) fn write(
     handle: &WindowsDirectorySecurity,
     before: &Descriptor,
     after: &Descriptor,
-) -> io::Result<()> {
+) -> io::Result<Descriptor> {
     super::super::preflight().map_err(|e| invalid(&e.to_string()))?;
     before.validate()?;
     after.validate()?;
@@ -282,7 +308,8 @@ pub(super) fn write(
         return Err(invalid("Root descriptor drifted before DACL mutation"));
     }
     let dacl = after.encoded()?;
-    // Only the DACL is set; owner, group, SACL and protection flags are untouched.
+    // Only the DACL is set; owner, group, SACL and the protection flag are not
+    // passed. The OS may still set SE_DACL_AUTO_INHERITED, which `landed` admits.
     native(unsafe {
         SetSecurityInfo(
             handle.as_raw_handle(),
@@ -295,10 +322,11 @@ pub(super) fn write(
         )
     })?;
     handle.revalidate().map_err(protection)?;
-    if read(handle)? != *after {
+    let observed = read(handle)?;
+    if !landed(after, &observed) {
         return Err(invalid(
             "Root descriptor readback differs; grant journal retained",
         ));
     }
-    Ok(())
+    Ok(observed)
 }

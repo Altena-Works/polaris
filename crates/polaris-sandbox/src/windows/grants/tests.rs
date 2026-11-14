@@ -184,6 +184,7 @@ fn journal_with(entry: Entry) -> Journal {
             path: PathBuf::from(r"\\?\D:\grant-fixture"),
             identity: identity(1),
             baseline: descriptor(),
+            auto_inherited: false,
         },
     );
     journal.grants.insert(entry.id.clone(), entry);
@@ -355,4 +356,216 @@ fn windows_grant_unit_d8_refuses_dacl_write_without_changes() {
         .unwrap();
     assert!(acl::write(&handle, &before, &after).is_err());
     assert!(acl::read(&handle).unwrap() == before);
+}
+
+// SE_DACL_AUTO_INHERITED amendment (spec 2026-11-14): SetSecurityInfo sets
+// 0x0400 on a protected explicit-ACE root (observed 0x1004 -> 0x1404).
+#[test]
+fn windows_grant_unit_landed_admits_only_a_newly_set_auto_inherited_bit() {
+    let recorded = descriptor();
+    assert!(acl::landed(&recorded, &recorded));
+    assert_eq!(recorded.latched().control, 0x1404);
+    assert!(acl::landed(&recorded, &recorded.latched()));
+    // 1 -> 0 is drift.
+    assert!(!acl::landed(&recorded.latched(), &recorded));
+    let mut unprotected = recorded.latched();
+    unprotected.control &= !0x1000;
+    assert!(!acl::landed(&recorded, &unprotected));
+    let mut request = recorded.latched();
+    request.control |= 0x0100;
+    assert!(!acl::landed(&recorded, &request));
+    let extra = recorded
+        .latched()
+        .add(&acl::allow(&sid(4), acl::READ_EXECUTE).unwrap())
+        .unwrap();
+    assert!(!acl::landed(&recorded, &extra));
+    let mut fewer = recorded.latched();
+    fewer.aces.clear();
+    assert!(!acl::landed(&recorded, &fewer));
+    let mut owner = recorded.latched();
+    owner.owner = sid(9);
+    assert!(!acl::landed(&recorded, &owner));
+    let ordered = recorded
+        .add(&acl::allow(&sid(4), acl::READ_EXECUTE).unwrap())
+        .unwrap();
+    let mut reordered = ordered.latched();
+    reordered.aces.swap(0, 1);
+    assert!(!acl::landed(&ordered, &reordered));
+}
+#[test]
+fn windows_grant_unit_only_protected_explicit_roots_are_admissible() {
+    let mut three = descriptor();
+    three
+        .aces
+        .push(acl::allow(&sid(4), acl::READ_EXECUTE).unwrap());
+    three
+        .aces
+        .push(acl::allow(&sid(5), acl::READ_EXECUTE).unwrap());
+    three.validate().unwrap();
+    assert!(three.admissible());
+    assert!(three.latched().admissible());
+    let mut unprotected = three.clone();
+    unprotected.control = 0x0404;
+    assert!(!unprotected.admissible());
+    let mut request = three.clone();
+    request.control = 0x1104;
+    assert!(!request.admissible());
+    let mut inherited = three.clone();
+    let mut ace = acl::allow(&sid(6), acl::MODIFY).unwrap();
+    ace[1] |= 0x10;
+    inherited.aces.push(ace);
+    inherited.validate().unwrap();
+    assert!(!inherited.admissible());
+}
+#[test]
+fn windows_grant_unit_recovery_accepts_recorded_sides_and_their_latched_forms_only() {
+    let row = entry(&"a".repeat(32), 1, 10, descriptor());
+    let before = descriptor();
+    let after = row.transition_after().unwrap();
+    assert_eq!(row.recovery_target(&before, false).unwrap(), after);
+    assert_eq!(row.recovery_target(&after, false).unwrap(), after);
+    // The target keeps the observed control so the equal-control write
+    // precondition holds when an interrupted write already set the bit.
+    assert_eq!(
+        row.recovery_target(&before.latched(), false).unwrap(),
+        after.latched()
+    );
+    assert_eq!(
+        row.recovery_target(&after.latched(), false).unwrap(),
+        after.latched()
+    );
+    // Once the root has latched, the bit can no longer be newly set.
+    assert!(row.recovery_target(&before.latched(), true).is_err());
+    // A transition without an owned delta never writes, so it cannot latch.
+    let mut unowned = row.clone();
+    unowned.delta = None;
+    assert_eq!(unowned.recovery_target(&before, false).unwrap(), before);
+    assert!(unowned.recovery_target(&before.latched(), false).is_err());
+    let extra = after
+        .add(&acl::allow(&sid(11), acl::MODIFY).unwrap())
+        .unwrap();
+    assert!(row.recovery_target(&extra.latched(), false).is_err());
+    // Recorded after the latch: a 1 -> 0 observation is drift.
+    let mut later = row.clone();
+    later.transition_before = before.latched();
+    assert!(later.recovery_target(&before, false).is_err());
+    // An interrupted revoke recorded before the latch.
+    let mut revoking = row.clone();
+    revoking.state = GrantState::Revoking;
+    revoking.transition_before = after.clone();
+    assert_eq!(
+        revoking.recovery_target(&before.latched(), false).unwrap(),
+        before.latched()
+    );
+}
+#[test]
+fn windows_grant_unit_prepared_landed_with_auto_inherited_is_revoked_without_applied() {
+    let a = "a".repeat(32);
+    let root = key(identity(1)).unwrap();
+    let journal = journal_with(entry(&a, 1, 10, descriptor()));
+    journal.validate().unwrap();
+    // The 11/14 d3 state: Prepared, ACE applied by the OS, bit newly set.
+    let landed = journal.grants[&a].transition_after().unwrap().latched();
+    let next = journal.revoking(&a, &landed).unwrap();
+    assert_eq!(next.grants[&a].state, GrantState::Revoking);
+    assert_eq!(next.grants[&a].transition_before, landed);
+    assert!(next.roots[&root].auto_inherited);
+    assert_eq!(
+        next.grants[&a].transition_after().unwrap(),
+        descriptor().latched()
+    );
+    assert_eq!(journal.grants[&a].state, GrantState::Prepared);
+    let done = next.settle(&a, &descriptor().latched()).unwrap();
+    assert_eq!(done.grants[&a].state, GrantState::Revoked);
+    assert_eq!(done.expected(&root, None).unwrap(), descriptor().latched());
+    // Prepared whose ACE never landed but whose root gained the bit.
+    let next = journal.revoking(&a, &descriptor().latched()).unwrap();
+    assert!(next.roots[&root].auto_inherited);
+    assert_eq!(next.grants[&a].transition_before, landed);
+    // An unrelated extra ACE stays refused.
+    let extra = landed
+        .add(&acl::allow(&sid(12), acl::MODIFY).unwrap())
+        .unwrap();
+    assert!(journal.revoking(&a, &extra).is_err());
+    // An Applied grant whose root gained the bit outside a transition is drift.
+    let mut applied = journal_with(entry(&a, 1, 10, descriptor()));
+    applied.grants.get_mut(&a).unwrap().state = GrantState::Applied;
+    applied.validate().unwrap();
+    let outside = applied.expected(&root, None).unwrap().latched();
+    assert!(applied.revoking(&a, &outside).is_err());
+}
+#[test]
+fn windows_grant_unit_settle_latches_and_unlatched_records_are_unchanged() {
+    let a = "a".repeat(32);
+    let root = key(identity(1)).unwrap();
+    let journal = journal_with(entry(&a, 1, 10, descriptor()));
+    // Records that never latched serialize exactly as before and still parse.
+    let bytes = serde_json::to_vec(&journal).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("auto_inherited"));
+    let back: Journal = serde_json::from_slice(&bytes).unwrap();
+    back.validate().unwrap();
+    let after = journal.grants[&a].transition_after().unwrap();
+    let exact = journal.settle(&a, &after).unwrap();
+    assert_eq!(exact.grants[&a].state, GrantState::Applied);
+    assert!(!exact.roots[&root].auto_inherited);
+    let applied = journal.settle(&a, &after.latched()).unwrap();
+    assert!(applied.roots[&root].auto_inherited);
+    assert_eq!(applied.expected(&root, None).unwrap().control, 0x1404);
+    // Entry digests keep the requested values; the root carries the latch.
+    assert_eq!(applied.grants[&a].transition_before, descriptor());
+    assert!(
+        String::from_utf8_lossy(&serde_json::to_vec(&applied).unwrap())
+            .contains("\"auto_inherited\":true")
+    );
+    // Not published: an unrelated difference, a lost bit, or no pending state.
+    let extra = after
+        .latched()
+        .add(&acl::allow(&sid(12), acl::MODIFY).unwrap())
+        .unwrap();
+    assert!(journal.settle(&a, &extra).is_err());
+    let revoking = applied.revoking(&a, &after.latched()).unwrap();
+    assert!(revoking.settle(&a, &descriptor()).is_err());
+    assert!(applied.settle(&a, &after.latched()).is_err());
+    // The latch is only valid on a baseline without the bit and with an owned delta.
+    let mut wrong = applied.clone();
+    wrong.roots.get_mut(&root).unwrap().baseline = descriptor().latched();
+    assert!(wrong.validate().is_err());
+    let mut unowned = entry(&a, 1, 3, descriptor());
+    unowned.delta = None;
+    unowned.after_digest = unowned.transition_before.digest().unwrap();
+    let mut wrong = journal_with(unowned);
+    wrong.validate().unwrap();
+    wrong.roots.get_mut(&root).unwrap().auto_inherited = true;
+    assert!(wrong.validate().is_err());
+}
+#[test]
+fn windows_grant_unit_baseline_with_auto_inherited_never_latches_and_unowned_rows_refuse() {
+    let a = "a".repeat(32);
+    let root = key(identity(1)).unwrap();
+    // A root whose baseline already carries the bit: everything stays exact
+    // and the latch is never recorded.
+    let base = descriptor().latched();
+    let mut journal = journal_with(entry(&a, 1, 10, base.clone()));
+    journal.roots.get_mut(&root).unwrap().baseline = base.clone();
+    journal.validate().unwrap();
+    let after = journal.grants[&a].transition_after().unwrap();
+    assert_eq!(after.control, 0x1404);
+    let applied = journal.settle(&a, &after).unwrap();
+    assert!(!applied.roots[&root].auto_inherited);
+    applied.validate().unwrap();
+    let revoking = applied.revoking(&a, &after).unwrap();
+    assert!(!revoking.roots[&root].auto_inherited);
+    let revoked = revoking.settle(&a, &base).unwrap();
+    assert_eq!(revoked.grants[&a].state, GrantState::Revoked);
+    assert!(!revoked.roots[&root].auto_inherited);
+    assert_eq!(revoked.expected(&root, None).unwrap(), base);
+    // An unowned (delta-free) Prepared row never writes, so observing its
+    // recorded side with only the bit set is drift, not a landed write.
+    let mut unowned = entry(&a, 1, 3, descriptor());
+    unowned.delta = None;
+    unowned.after_digest = unowned.transition_before.digest().unwrap();
+    let journal = journal_with(unowned);
+    journal.validate().unwrap();
+    assert!(journal.revoking(&a, &descriptor().latched()).is_err());
+    assert!(journal.revoking(&a, &descriptor()).is_ok());
 }

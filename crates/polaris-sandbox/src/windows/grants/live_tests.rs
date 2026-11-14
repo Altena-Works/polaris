@@ -37,11 +37,30 @@ fn save(m: &TestManifest, name: &str, value: &impl Serialize) {
         .unwrap();
     file.sync_all().unwrap();
 }
-fn baseline(m: &TestManifest) -> Baseline {
-    serde_json::from_slice(&fs::read(m.fixture_root.join("baseline.json")).unwrap()).unwrap()
+/// Crash/recover phases target root "a" (default) or "b". The runner selects
+/// "b" so a still-unlatched root exercises the revoke-only recovery (N1 step 3).
+fn target(m: &TestManifest) -> (&'static str, PathBuf) {
+    match std::env::var("POLARIS_WINDOWS_GRANT_ROOT").as_deref() {
+        Err(_) | Ok("a") => ("a", m.root_a.clone()),
+        Ok("b") => ("b", m.root_b.clone()),
+        Ok(other) => panic!("Unknown grant fixture root {other}"),
+    }
 }
-fn root_handle(m: &TestManifest) -> WindowsDirectorySecurity {
-    WindowsPinnedDirectory::open_existing(&m.root_a)
+/// Set by the runner for the phases that must observe the first 0 -> 1
+/// SE_DACL_AUTO_INHERITED transition on an unlatched root.
+fn expect_latch() -> bool {
+    std::env::var("POLARIS_WINDOWS_GRANT_EXPECT_LATCH").as_deref() == Ok("1")
+}
+fn baseline(m: &TestManifest, label: &str) -> Baseline {
+    let name = if label == "a" {
+        "baseline.json"
+    } else {
+        "baseline-b.json"
+    };
+    serde_json::from_slice(&fs::read(m.fixture_root.join(name)).unwrap()).unwrap()
+}
+fn root_handle(root: &Path) -> WindowsDirectorySecurity {
+    WindowsPinnedDirectory::open_existing(root)
         .unwrap()
         .open_security()
         .unwrap()
@@ -49,11 +68,71 @@ fn root_handle(m: &TestManifest) -> WindowsDirectorySecurity {
 fn journal(m: &TestManifest) -> GrantJournal {
     GrantJournal::open(&m.fixture_root.join("state")).unwrap()
 }
-fn clean_root(m: &TestManifest) {
-    let old = baseline(m);
-    let handle = root_handle(m);
+fn root_latched(grants: &GrantJournal, identity: WindowsFileIdentity) -> bool {
+    grants
+        .journal
+        .roots
+        .get(&key(identity).unwrap())
+        .is_some_and(|root| root.auto_inherited)
+}
+/// The descriptor a fully revoked root returns to: every recorded byte, plus
+/// SE_DACL_AUTO_INHERITED only when the journal latched it on that root.
+fn restored_baseline(
+    grants: &GrantJournal,
+    identity: WindowsFileIdentity,
+    baseline: acl::Descriptor,
+) -> acl::Descriptor {
+    if root_latched(grants, identity) {
+        baseline.latched()
+    } else {
+        baseline
+    }
+}
+fn clean(m: &TestManifest, label: &str, root: &Path, grants: &GrantJournal) {
+    let old = baseline(m, label);
+    let handle = root_handle(root);
     assert_eq!(handle.identity(), old.identity);
-    assert!(acl::read(&handle).unwrap() == old.descriptor);
+    assert!(acl::read(&handle).unwrap() == restored_baseline(grants, old.identity, old.descriptor));
+}
+fn clean_root(m: &TestManifest, grants: &GrantJournal) {
+    clean(m, "a", &m.root_a, grants);
+}
+/// Whether the pre-existing child directory under `root` carries an inherited
+/// allow ACE for `sid`. The product verifies only the root, so the native
+/// phases check propagation to existing children after every grant/revoke.
+fn child_inherits(root: &Path, sid: &[u8]) -> bool {
+    let child = WindowsPinnedDirectory::open_existing(&root.join("existing-child"))
+        .unwrap()
+        .open_security()
+        .unwrap();
+    acl::read(&child)
+        .unwrap()
+        .aces
+        .iter()
+        .any(|ace| ace[0] == 0 && ace[1] & 0x10 != 0 && ace[8..] == *sid)
+}
+/// The journal latched the bit on this root and the root carries it.
+pub(in crate::windows) fn fixture_latched(
+    grants: &GrantJournal,
+    pin: &WindowsPinnedDirectory,
+) -> bool {
+    root_latched(grants, pin.identity())
+        && acl::read(&pin.open_security().unwrap()).unwrap().control & acl::AUTO_INHERITED != 0
+}
+pub(in crate::windows) fn fixture_restored(
+    grants: &GrantJournal,
+    pin: &WindowsPinnedDirectory,
+    baseline: &serde_json::Value,
+) -> bool {
+    let recorded: acl::Descriptor = serde_json::from_value(baseline.clone()).unwrap();
+    acl::read(&pin.open_security().unwrap()).unwrap()
+        == restored_baseline(grants, pin.identity(), recorded)
+}
+/// Fixture roots must have the measured shape and must not carry the bit yet,
+/// so the first recorded write exercises the 0 -> 1 transition.
+pub(in crate::windows) fn fixture_unlatched_admissible(pin: &WindowsPinnedDirectory) -> bool {
+    let descriptor = acl::read(&pin.open_security().unwrap()).unwrap();
+    descriptor.admissible() && descriptor.control & acl::AUTO_INHERITED == 0
 }
 fn ps(value: &Path) -> String {
     format!("'{}'", value.to_str().unwrap().replace('\'', "''"))
@@ -228,6 +307,14 @@ fn roundtrip(m: &TestManifest, profiles: &mut ProfileLedger) {
         && ace[8..] == sid
         && u32::from_le_bytes(ace[4..8].try_into().unwrap()) == acl::MODIFY));
     drop(child);
+    // P2 premise: recorded writes on this protected explicit-ACE root set
+    // SE_DACL_AUTO_INHERITED and the journal latched it.
+    let root_pin = WindowsPinnedDirectory::open_existing(&m.root_a).unwrap();
+    assert!(fixture_latched(&grants, &root_pin));
+    let latched_control = acl::read(&root_pin.open_security().unwrap())
+        .unwrap()
+        .control;
+    drop(root_pin);
     drop(grants);
     let server = Server::start();
     let inside = m.root_a.join("existing-child/output.txt");
@@ -264,25 +351,29 @@ fn roundtrip(m: &TestManifest, profiles: &mut ProfileLedger) {
         .expected(&key(write.root().identity()).unwrap(), None)
         .unwrap();
     grants.revoke(&w, &write).unwrap();
-    let current = acl::read(&root_handle(m)).unwrap();
+    let current = acl::read(&root_handle(&m.root_a)).unwrap();
+    let read_sid = read.sid_bytes().unwrap();
     assert!(
         current
             .aces
-            .contains(&acl::allow(&read.sid_bytes().unwrap(), acl::READ_EXECUTE).unwrap())
+            .contains(&acl::allow(&read_sid, acl::READ_EXECUTE).unwrap())
     );
     assert!(current != before);
+    // Revocation propagated to the existing child: W gone, R kept.
+    assert!(!child_inherits(&m.root_a, &sid));
+    assert!(child_inherits(&m.root_a, &read_sid));
     grants.revoke(&r, &read).unwrap();
-    clean_root(m);
+    assert!(!child_inherits(&m.root_a, &read_sid));
+    clean_root(m, &grants);
     save(
         m,
         "roundtrip.json",
-        &serde_json::json!({"read_grant":r,"write_grant":w,"wf1":true,"wf2":true,"inherited_existing_child":true,"other_grant_preserved":true,"restored":true}),
+        &serde_json::json!({"read_grant":r,"write_grant":w,"wf1":true,"wf2":true,"inherited_existing_child":true,"other_grant_preserved":true,"child_inheritance_removed":true,"root_latched_control":latched_control,"aces_restored":true}),
     );
 }
 fn recover(m: &TestManifest, profiles: &mut ProfileLedger, phase: &str) {
-    let profile = profiles
-        .ensure(&m.root_a, ProfileMode::WorkspaceWrite)
-        .unwrap();
+    let (label, root) = target(m);
+    let profile = profiles.ensure(&root, ProfileMode::WorkspaceWrite).unwrap();
     let mut grants = journal(m);
     let pending: Vec<_> = grants
         .journal
@@ -293,27 +384,56 @@ fn recover(m: &TestManifest, profiles: &mut ProfileLedger, phase: &str) {
         .collect();
     assert_eq!(pending.len(), 1);
     let entry = &pending[0];
-    let current = acl::read(&root_handle(m)).unwrap();
+    let identity = baseline(m, label).identity;
+    assert_eq!(entry.root, key(identity).unwrap());
+    let latched_before = root_latched(&grants, identity);
+    let current = acl::read(&root_handle(&root)).unwrap();
     let before_acl = phase == "recover-before-acl";
-    assert!(
-        current
-            == if before_acl || entry.state == GrantState::Revoking {
-                entry.transition_before.clone()
-            } else {
-                entry.transition_after().unwrap()
-            }
+    let side = if before_acl || entry.state == GrantState::Revoking {
+        entry.transition_before.clone()
+    } else {
+        entry.transition_after().unwrap()
+    };
+    if before_acl || phase == "recover-revoke" {
+        // No DACL write happened at these boundaries.
+        assert!(current == side);
+    } else {
+        // The recorded side, or that side with only SE_DACL_AUTO_INHERITED
+        // newly set by the interrupted write.
+        assert!(acl::landed(&side, &current));
+    }
+    let newly_latched =
+        side.control & acl::AUTO_INHERITED == 0 && current.control & acl::AUTO_INHERITED != 0;
+    assert_eq!(
+        newly_latched,
+        expect_latch(),
+        "first 0 -> 1 transition expectation differs"
     );
-    if entry.state == GrantState::Prepared {
+    if newly_latched {
+        assert!(!latched_before);
+    }
+    let sid = profile.sid_bytes().unwrap();
+    // The ACE has reached the existing child unless the crash preceded the write.
+    assert_eq!(child_inherits(&root, &sid), !before_acl);
+    // Before publication the ACE has landed but Applied was never recorded
+    // (the 11/14 d3 state): revoke it directly, without publishing Applied.
+    let revoke_only = phase == "recover-before-publication";
+    if entry.state == GrantState::Prepared && !revoke_only {
         grants.reconcile(&entry.id, &profile).unwrap();
         assert_eq!(grants.journal.grants[&entry.id].state, GrantState::Applied);
     }
     grants.revoke(&entry.id, &profile).unwrap();
     assert_eq!(grants.journal.grants[&entry.id].state, GrantState::Revoked);
-    clean_root(m);
+    let latched_after = root_latched(&grants, identity);
+    if newly_latched {
+        assert!(latched_after);
+    }
+    assert!(!child_inherits(&root, &sid));
+    clean(m, label, &root, &grants);
     save(
         m,
         &format!("{phase}.json"),
-        &serde_json::json!({"id":entry.id,"recorded_state":entry.state,"before_endpoint":before_acl,"recovered_and_revoked":true,"restored":true}),
+        &serde_json::json!({"id":entry.id,"root":label,"recorded_state":entry.state,"before_endpoint":before_acl,"revoked_without_applied":revoke_only && entry.state == GrantState::Prepared,"side_control":side.control,"observed_control":current.control,"newly_latched":newly_latched,"latched_before":latched_before,"latched_after":latched_after,"child_inheritance_removed":true,"recovered_and_revoked":true,"aces_restored":true}),
     );
 }
 fn invariants(m: &TestManifest, profiles: &mut ProfileLedger) {
@@ -322,7 +442,7 @@ fn invariants(m: &TestManifest, profiles: &mut ProfileLedger) {
         .unwrap();
     let mut grants = journal(m);
     let id = grants.ensure_project(&profile).unwrap();
-    let handle = root_handle(m);
+    let handle = root_handle(&m.root_a);
     let valid = acl::read(&handle).unwrap();
     let drift = valid
         .add(&acl::allow(&valid.owner, acl::READ_EXECUTE).unwrap())
@@ -333,6 +453,27 @@ fn invariants(m: &TestManifest, profiles: &mut ProfileLedger) {
     let unchanged = acl::read(&handle).unwrap() == drift && grants.snapshot == before;
     acl::write(&handle, &drift, &valid).unwrap();
     assert!(refused && unchanged);
+    // N1 step 6: an ordinary inheriting folder is not an admissible grant
+    // root; it is refused before any journal record or DACL change.
+    let root_c = m.fixture_root.join("root-c");
+    fs::create_dir(&root_c).unwrap();
+    let pin_c = WindowsPinnedDirectory::open_existing(&root_c).unwrap();
+    let before_c = acl::read(&pin_c.open_security().unwrap()).unwrap();
+    assert!(!before_c.admissible());
+    let snapshot = grants.snapshot.clone();
+    let bytes = fs::read(m.fixture_root.join("state").join(FILE)).unwrap();
+    let error = format!(
+        "{:?}",
+        grants.ensure_readable(&profile, &pin_c).unwrap_err()
+    );
+    assert!(error.contains("protected DACL"), "{error}");
+    assert!(grants.snapshot == snapshot);
+    assert_eq!(
+        fs::read(m.fixture_root.join("state").join(FILE)).unwrap(),
+        bytes
+    );
+    assert!(acl::read(&pin_c.open_security().unwrap()).unwrap() == before_c);
+    drop(pin_c);
     let original = grants.journal.grants[&id].profile.clone();
     grants
         .journal
@@ -340,7 +481,7 @@ fn invariants(m: &TestManifest, profiles: &mut ProfileLedger) {
         .get_mut(&id)
         .unwrap()
         .profile
-        .folder_identity = baseline(m).identity;
+        .folder_identity = baseline(m, "a").identity;
     grants.save().unwrap();
     let before = grants.snapshot.clone();
     assert!(grants.reconcile(&id, &profile).is_err());
@@ -348,10 +489,11 @@ fn invariants(m: &TestManifest, profiles: &mut ProfileLedger) {
     grants.journal.grants.get_mut(&id).unwrap().profile = original;
     grants.save().unwrap();
     grants.revoke(&id, &profile).unwrap();
+    assert!(!child_inherits(&m.root_a, &profile.sid_bytes().unwrap()));
     drop(grants);
     drop(profile);
     drop(handle);
-    clean_root(m);
+    clean_root(m, &journal(m));
     let original = m.fixture_root.join("root-a-original");
     fs::rename(&m.root_a, &original).unwrap();
     fs::create_dir(&m.root_a).unwrap();
@@ -363,11 +505,11 @@ fn invariants(m: &TestManifest, profiles: &mut ProfileLedger) {
     fs::remove_dir(&m.root_a).unwrap();
     fs::rename(&original, &m.root_a).unwrap();
     assert!(rejected && unchanged);
-    clean_root(m);
+    clean_root(m, &journal(m));
     save(
         m,
         "invariants.json",
-        &serde_json::json!({"descriptor_drift_refused":true,"profile_binding_refused":true,"root_replacement_refused":true,"journal_unchanged_on_refusal":true,"restored":true}),
+        &serde_json::json!({"descriptor_drift_refused":true,"profile_binding_refused":true,"root_replacement_refused":true,"non_admissible_root_refused":true,"journal_unchanged_on_refusal":true,"child_inheritance_removed":true,"aces_restored":true}),
     );
 }
 
@@ -513,11 +655,12 @@ fn recover_host(m: &TestManifest, profiles: &mut ProfileLedger) {
     for id in ids {
         grants.revoke(&id, &profile).unwrap();
     }
-    clean_root(m);
+    assert!(!child_inherits(&m.root_a, &profile.sid_bytes().unwrap()));
+    clean_root(m, &grants);
     save(
         m,
         "recover-host.json",
-        &serde_json::json!({"original_parent_and_grandchild_stopped":true,"durable_refs_closed":true,"revoked":true,"restored":true}),
+        &serde_json::json!({"original_parent_and_grandchild_stopped":true,"durable_refs_closed":true,"revoked":true,"child_inheritance_removed":true,"aces_restored":true}),
     );
 }
 
@@ -548,17 +691,22 @@ fn windows_grant_native_phase() {
     let (m, mut profiles) = grant_fixture(phase == "setup");
     match phase.as_str() {
         "setup" => {
-            let handle = root_handle(&m);
-            save(
-                &m,
-                "baseline.json",
-                &Baseline {
-                    identity: handle.identity(),
-                    descriptor: acl::read(&handle).unwrap(),
-                },
-            );
-            fs::create_dir(m.root_a.join("existing-child")).unwrap();
-            fs::write(m.root_a.join("existing-child/existing.txt"), "before grant").unwrap();
+            for (name, root) in [("baseline.json", &m.root_a), ("baseline-b.json", &m.root_b)] {
+                assert!(fixture_unlatched_admissible(
+                    &WindowsPinnedDirectory::open_existing(root).unwrap()
+                ));
+                let handle = root_handle(root);
+                save(
+                    &m,
+                    name,
+                    &Baseline {
+                        identity: handle.identity(),
+                        descriptor: acl::read(&handle).unwrap(),
+                    },
+                );
+                fs::create_dir(root.join("existing-child")).unwrap();
+                fs::write(root.join("existing-child/existing.txt"), "before grant").unwrap();
+            }
             drop(profiles.ensure(&m.root_a, ProfileMode::ReadOnly).unwrap());
             drop(
                 profiles
@@ -573,11 +721,17 @@ fn windows_grant_native_phase() {
         }
         "roundtrip" => roundtrip(&m, &mut profiles),
         "crash-before-acl" | "crash-after-acl" | "crash-before-publication" | "crash-revoke" => {
-            clean_root(&m);
-            let profile = profiles
-                .ensure(&m.root_a, ProfileMode::WorkspaceWrite)
-                .unwrap();
+            let (label, root) = target(&m);
             let mut grants = journal(&m);
+            clean(&m, label, &root, &grants);
+            if expect_latch() {
+                // The recovery phase must observe the first 0 -> 1 transition.
+                assert!(fixture_unlatched_admissible(
+                    &WindowsPinnedDirectory::open_existing(&root).unwrap()
+                ));
+                assert!(!root_latched(&grants, baseline(&m, label).identity));
+            }
+            let profile = profiles.ensure(&root, ProfileMode::WorkspaceWrite).unwrap();
             let id = grants.ensure_project(&profile).unwrap();
             if phase == "crash-revoke" {
                 grants.revoke(&id, &profile).unwrap();
@@ -595,9 +749,14 @@ fn windows_grant_native_phase() {
             let mut grants = journal(&m);
             grants.recover_execution_refs().unwrap();
             let bindings = grant_fixture_bindings(&profiles);
-            assert!(bindings.len() <= 2);
+            // At most the four manifest names (root a/b x read/write).
+            assert!(bindings.len() <= 4);
+            let mut sids = Vec::new();
+            // Revoke every grant first: one profile's ACE must not block
+            // another profile's deletion when both share the root.
             for binding in &bindings {
                 let profile = profiles.resolve(binding).unwrap();
+                sids.push(profile.sid_bytes().unwrap());
                 let ids: Vec<_> = grants
                     .journal
                     .grants
@@ -608,14 +767,22 @@ fn windows_grant_native_phase() {
                 for id in ids {
                     grants.revoke(&id, &profile).unwrap();
                 }
-                drop(profile);
+            }
+            for binding in &bindings {
                 profiles.delete_unreferenced(binding, &grants).unwrap();
             }
-            clean_root(&m);
+            for root in [&m.root_a, &m.root_b] {
+                for sid in &sids {
+                    assert!(!child_inherits(root, sid));
+                }
+            }
+            clean_root(&m, &grants);
+            clean(&m, "b", &m.root_b, &grants);
+            let control = |root: &Path| acl::read(&root_handle(root)).unwrap().control;
             save(
                 &m,
                 "cleanup.json",
-                &serde_json::json!({"owned_profiles_removed":bindings.len(),"all_grants_revoked":grants.journal.grants.values().all(|row|row.state==GrantState::Revoked),"all_runtime_refs_closed":grants.journal.leases.values().all(|row|row.closed),"root_restored":true}),
+                &serde_json::json!({"owned_profiles_removed":bindings.len(),"all_grants_revoked":grants.journal.grants.values().all(|row|row.state==GrantState::Revoked),"all_runtime_refs_closed":grants.journal.leases.values().all(|row|row.closed),"child_inheritance_removed":true,"aces_restored":true,"controls_after_revoke":{"a":control(&m.root_a),"b":control(&m.root_b)}}),
             );
         }
         _ => unreachable!(),

@@ -5,7 +5,10 @@ use crate::windows::{
     self, HelperLaunch, HostHelperGuard,
     grants::{
         GrantJournal, GrantState,
-        live_tests::{ObservedProcess, dead, fixture_descriptor, fixture_runtime_refs, observe},
+        live_tests::{
+            ObservedProcess, dead, fixture_descriptor, fixture_latched, fixture_restored,
+            fixture_runtime_refs, fixture_unlatched_admissible, observe,
+        },
     },
     profiles::{
         ProfileLedger,
@@ -230,6 +233,12 @@ fn setup(m: &TestManifest, profiles: &mut ProfileLedger) {
     file.flush().unwrap();
     drop(file);
     fs::write(m.root_b.join("outside.txt"), "outside unchanged").unwrap();
+    // Stage 8 must exercise the first recorded 0 -> 1 SE_DACL_AUTO_INHERITED
+    // transition on both the project root and the helper image directory.
+    assert!(fixture_unlatched_admissible(
+        &WindowsPinnedDirectory::open_existing(&m.root_a).unwrap()
+    ));
+    assert!(fixture_unlatched_admissible(directory.directory()));
     save(
         m,
         "helper-baseline.json",
@@ -253,6 +262,18 @@ fn roundtrip(m: &TestManifest, profiles: &mut ProfileLedger) {
         .unwrap();
     let path = m.root_a.join("source.txt");
     text(&invoke(m, &profile, write(&path, "日本語\n")));
+    // The first project MODIFY and helper-image RX grants were the first
+    // recorded writes on both roots: each latched SE_DACL_AUTO_INHERITED.
+    let grants = journal(m);
+    assert!(fixture_latched(
+        &grants,
+        &WindowsPinnedDirectory::open_existing(&m.root_a).unwrap()
+    ));
+    assert!(fixture_latched(
+        &grants,
+        &WindowsPinnedDirectory::open_existing(&leaf(m)).unwrap()
+    ));
+    drop(grants);
     let output = invoke(m, &profile, read(&path));
     text(&output);
     assert!(output["text"].as_str().unwrap().contains("日本語"));
@@ -301,7 +322,7 @@ fn roundtrip(m: &TestManifest, profiles: &mut ProfileLedger) {
     save(
         m,
         "helper-roundtrip.json",
-        &json!({"product_operations":9,"workspace_read_write_edit":true,"readonly_read":true,"readonly_mutations_refused":2,"outside_operations_refused":2,"typed_request_error":true}),
+        &json!({"product_operations":9,"workspace_read_write_edit":true,"readonly_read":true,"readonly_mutations_refused":2,"outside_operations_refused":2,"typed_request_error":true,"first_grants_latched":{"root":true,"image":true}}),
     );
 }
 fn spoof(m: &TestManifest, profiles: &mut ProfileLedger) {
@@ -433,6 +454,7 @@ fn cleanup(m: &TestManifest, profiles: &mut ProfileLedger) {
     grants.recover_execution_refs().unwrap();
     let bindings = grant_fixture_bindings(profiles);
     assert!(bindings.len() <= 2);
+    // Revoke every grant before deleting any profile.
     for binding in &bindings {
         let profile = profiles.resolve(binding).unwrap();
         for view in grants.list().unwrap() {
@@ -442,7 +464,8 @@ fn cleanup(m: &TestManifest, profiles: &mut ProfileLedger) {
                 grants.revoke(&view.id, &profile).unwrap();
             }
         }
-        drop(profile);
+    }
+    for binding in &bindings {
         profiles.delete_unreferenced(binding, &grants).unwrap();
     }
     assert!(
@@ -456,19 +479,18 @@ fn cleanup(m: &TestManifest, profiles: &mut ProfileLedger) {
     let baseline: Value =
         serde_json::from_slice(&fs::read(m.fixture_root.join("helper-baseline.json")).unwrap())
             .unwrap();
-    assert_eq!(
-        fixture_descriptor(&WindowsPinnedDirectory::open_existing(&m.root_a).unwrap()),
-        baseline["root"]
-    );
-    assert_eq!(
-        fixture_descriptor(&WindowsPinnedDirectory::open_existing(&leaf(m)).unwrap()),
-        baseline["image"]
-    );
+    let root = WindowsPinnedDirectory::open_existing(&m.root_a).unwrap();
+    let image = WindowsPinnedDirectory::open_existing(&leaf(m)).unwrap();
+    // ACE bytes, order, owner, group and protection as recorded; the
+    // SE_DACL_AUTO_INHERITED bit as latched in the journal.
+    assert!(fixture_restored(&grants, &root, &baseline["root"]));
+    assert!(fixture_restored(&grants, &image, &baseline["image"]));
+    let controls = json!({"root":fixture_descriptor(&root)["control"],"image":fixture_descriptor(&image)["control"]});
     stage(m).verify().unwrap();
     save(
         m,
         "helper-cleanup.json",
-        &json!({"owned_profiles_removed":bindings.len(),"all_grants_revoked":true,"all_runtime_refs_closed":true,"target_dacls_restored":true}),
+        &json!({"owned_profiles_removed":bindings.len(),"all_grants_revoked":true,"all_runtime_refs_closed":true,"aces_restored":true,"controls_after_revoke":controls}),
     );
 }
 #[test]

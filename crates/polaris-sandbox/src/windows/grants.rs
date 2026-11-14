@@ -87,6 +87,11 @@ struct Root {
     path: PathBuf,
     identity: WindowsFileIdentity,
     baseline: acl::Descriptor,
+    /// A recorded write set SE_DACL_AUTO_INHERITED on a baseline without it.
+    /// Absent (false) records serialize exactly as before; a set record is
+    /// refused by older binaries through `deny_unknown_fields`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    auto_inherited: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,8 +133,29 @@ impl Entry {
         }
         Ok(after)
     }
+    /// Classify the observed root for an unresolved transition and return the
+    /// descriptor to (re)write. Besides the two recorded sides, a delta-bearing
+    /// transition recorded before its root latched SE_DACL_AUTO_INHERITED may
+    /// observe either side with only that bit newly set; the target keeps it.
+    fn recovery_target(
+        &self,
+        current: &acl::Descriptor,
+        root_latched: bool,
+    ) -> io::Result<acl::Descriptor> {
+        let before = &self.transition_before;
+        let after = self.transition_after()?;
+        if current == before || *current == after {
+            return Ok(after);
+        }
+        let latchable =
+            self.delta.is_some() && !root_latched && before.control & acl::AUTO_INHERITED == 0;
+        if latchable && (*current == before.latched() || *current == after.latched()) {
+            return Ok(after.latched());
+        }
+        Err(invalid("Unknown descriptor drift during grant recovery"))
+    }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
     schema_version: u32,
@@ -163,6 +189,15 @@ impl Journal {
             root.baseline.validate()?;
             if !self.grants.values().any(|entry| entry.root == *name) {
                 return Err(invalid("Orphan grant root record"));
+            }
+            if root.auto_inherited
+                && (root.baseline.control & acl::AUTO_INHERITED != 0
+                    || !self
+                        .grants
+                        .values()
+                        .any(|entry| entry.root == *name && entry.delta.is_some()))
+            {
+                return Err(invalid("Grant root inheritance latch is inconsistent"));
             }
         }
         let mut pending = BTreeMap::new();
@@ -225,12 +260,14 @@ impl Journal {
         Ok(())
     }
     fn expected(&self, root: &str, exclude: Option<&str>) -> io::Result<acl::Descriptor> {
-        let mut descriptor = self
+        let record = self
             .roots
             .get(root)
-            .ok_or_else(|| invalid("Missing grant root"))?
-            .baseline
-            .clone();
+            .ok_or_else(|| invalid("Missing grant root"))?;
+        let mut descriptor = record.baseline.clone();
+        if record.auto_inherited {
+            descriptor.control |= acl::AUTO_INHERITED;
+        }
         let mut entries: Vec<_> = self
             .grants
             .values()
@@ -252,6 +289,97 @@ impl Journal {
         self.grants.values().any(|entry| {
             entry.root == root && matches!(entry.state, GrantState::Prepared | GrantState::Revoking)
         })
+    }
+    /// Publish the end of a pending transition whose write landed as
+    /// `observed`. A newly set SE_DACL_AUTO_INHERITED on a baseline without it
+    /// is latched on the root in the same record; the whole projection must
+    /// then equal the observed descriptor or nothing is published.
+    fn settle(&self, id: &str, observed: &acl::Descriptor) -> io::Result<Self> {
+        let mut next = self.clone();
+        let entry = next
+            .grants
+            .get_mut(id)
+            .ok_or_else(|| invalid("Unknown grant ID"))?;
+        entry.state = match entry.state {
+            GrantState::Prepared => GrantState::Applied,
+            GrantState::Revoking => GrantState::Revoked,
+            GrantState::Applied | GrantState::Revoked => {
+                return Err(invalid("Grant transition is not pending"));
+            }
+        };
+        let root = entry.root.clone();
+        let record = next
+            .roots
+            .get_mut(&root)
+            .ok_or_else(|| invalid("Missing grant root"))?;
+        if observed.control & acl::AUTO_INHERITED != 0
+            && record.baseline.control & acl::AUTO_INHERITED == 0
+        {
+            record.auto_inherited = true;
+        }
+        if next.expected(&root, None)? != *observed {
+            return Err(invalid(
+                "Grant publication would not match the observed root descriptor",
+            ));
+        }
+        next.validate()?;
+        Ok(next)
+    }
+    /// Move a Prepared or Applied grant to Revoking against the observed root.
+    /// A Prepared transition recorded before its root latched may have landed
+    /// with only SE_DACL_AUTO_INHERITED newly set (a crash after
+    /// SetSecurityInfo, before Applied); it is revoked directly, because
+    /// publishing Applied first could leave a usable grant after a crash.
+    fn revoking(&self, id: &str, current: &acl::Descriptor) -> io::Result<Self> {
+        let mut entry = self
+            .grants
+            .get(id)
+            .cloned()
+            .ok_or_else(|| invalid("Unknown grant ID"))?;
+        let prepared = match entry.state {
+            GrantState::Prepared => true,
+            GrantState::Applied => false,
+            GrantState::Revoking | GrantState::Revoked => {
+                return Err(invalid("Grant is already being revoked"));
+            }
+        };
+        let mut with_grant = if prepared {
+            entry.transition_after()?
+        } else {
+            self.expected(&entry.root, None)?
+        };
+        let mut after = self.expected(&entry.root, Some(id))?;
+        let mut latch = false;
+        if *current != with_grant && !(prepared && *current == after) {
+            let latchable = prepared
+                && entry.delta.is_some()
+                && !self
+                    .roots
+                    .get(&entry.root)
+                    .ok_or_else(|| invalid("Missing grant root"))?
+                    .auto_inherited
+                && with_grant.control & acl::AUTO_INHERITED == 0;
+            if !(latchable && (*current == with_grant.latched() || *current == after.latched())) {
+                return Err(invalid("Descriptor drift before revoke; no changes made"));
+            }
+            with_grant = with_grant.latched();
+            after = after.latched();
+            latch = true;
+        }
+        let root = entry.root.clone();
+        entry.state = GrantState::Revoking;
+        entry.transition_before = with_grant;
+        entry.after_digest = after.digest()?;
+        let mut next = self.clone();
+        next.grants.insert(id.to_owned(), entry);
+        if latch {
+            next.roots
+                .get_mut(&root)
+                .ok_or_else(|| invalid("Missing grant root"))?
+                .auto_inherited = true;
+        }
+        next.validate()?;
+        Ok(next)
     }
 }
 
@@ -429,6 +557,11 @@ impl GrantJournal {
         }
         let handle = pin.open_security().map_err(protection)?;
         let current = acl::read(&handle)?;
+        if !current.admissible() {
+            return Err(invalid(
+                "Grant root must have a protected DACL with explicit ACEs only; no changes made",
+            ));
+        }
         let path = PathBuf::from(super::profiles::canonical(pin)?);
         if let Some(root) = self.journal.roots.get(&root_key)
             && (root.path != path
@@ -460,6 +593,7 @@ impl GrantJournal {
             path,
             identity: pin.identity(),
             baseline: current.clone(),
+            auto_inherited: false,
         });
         root.baseline.validate()?;
         let ace = acl::allow(&sid, right.mask())?;
@@ -578,28 +712,23 @@ impl GrantJournal {
             ));
         }
         let current = acl::read(handle)?;
-        if current != entry.transition_before && current != after {
-            return Err(invalid("Unknown descriptor drift during grant recovery"));
-        }
+        let target = entry.recovery_target(&current, root.auto_inherited)?;
         // Retry the recorded inheritable delta even when the root is already
         // at the after-side: an interrupted SDK call may not have completed
         // propagation to existing children. Unowned preexisting ACEs are untouched.
-        if entry.delta.is_some() {
-            acl::write(handle, &current, &after)?;
-        }
+        let observed = if entry.delta.is_some() {
+            acl::write(handle, &current, &target)?
+        } else {
+            current
+        };
         fail_point("grant_after_acl")?;
         handle.revalidate().map_err(protection)?;
         profile.verify()?;
-        if acl::read(handle)? != after {
+        if acl::read(handle)? != observed {
             return Err(invalid("Grant readback changed before publication"));
         }
         fail_point("grant_before_publication")?;
-        self.journal.grants.get_mut(id).expect("known grant").state =
-            if entry.state == GrantState::Prepared {
-                GrantState::Applied
-            } else {
-                GrantState::Revoked
-            };
+        self.journal = self.journal.settle(id, &observed)?;
         self.save()
     }
     /// The caller must display the returned list target and obtain explicit user
@@ -610,7 +739,7 @@ impl GrantJournal {
             self.recover_execution_refs()?;
             let _mutation = profile.begin_mutation()?;
             self.verify()?;
-            let mut entry = self
+            let entry = self
                 .journal
                 .grants
                 .get(id)
@@ -628,19 +757,7 @@ impl GrantJournal {
                 return Err(invalid("Grant root has another unresolved transition"));
             }
             let current = acl::read(&handle)?;
-            let with_grant = if entry.state == GrantState::Prepared {
-                entry.transition_after()?
-            } else {
-                self.journal.expected(&entry.root, None)?
-            };
-            let after = self.journal.expected(&entry.root, Some(id))?;
-            if current != with_grant && !(entry.state == GrantState::Prepared && current == after) {
-                return Err(invalid("Descriptor drift before revoke; no changes made"));
-            }
-            entry.state = GrantState::Revoking;
-            entry.transition_before = with_grant;
-            entry.after_digest = after.digest()?;
-            self.journal.grants.insert(id.to_owned(), entry);
+            self.journal = self.journal.revoking(id, &current)?;
             self.save()?;
             fail_point("grant_revoke_prepared")?;
             self.reconcile_mutation(id, profile, &handle)
