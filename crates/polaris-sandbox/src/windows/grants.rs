@@ -734,4 +734,6 @@ fn fail_point(_name: &str) -> io::Result<()> {
 }
 
 #[cfg(test)]
+mod live_tests;
+#[cfg(test)]
 mod tests;

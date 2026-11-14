@@ -140,14 +140,17 @@ fn windows_profile_unit_native_root_pins_reject_alias_and_preserve_canonical_ide
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TestManifest {
+pub(in crate::windows) struct TestManifest {
     schema_version: u32,
-    fixture_root: PathBuf,
-    root_a: PathBuf,
-    root_b: PathBuf,
+    pub(in crate::windows) fixture_root: PathBuf,
+    pub(in crate::windows) root_a: PathBuf,
+    pub(in crate::windows) root_b: PathBuf,
     profiles: Vec<String>,
 }
 fn live_manifest() -> TestManifest {
+    read_live_manifest(false)
+}
+fn read_live_manifest(create_grant_fixture: bool) -> TestManifest {
     assert!(
         !super::super::current_process_in_job().unwrap(),
         "U5 must run outside the Codex outer job"
@@ -161,14 +164,32 @@ fn live_manifest() -> TestManifest {
         .expect("pinned U5 profile manifest required");
     let manifest: TestManifest = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
     assert_eq!(manifest.schema_version, 1);
-    let allowed = Path::new(
+    let old_base = Path::new(
         r"D:\works\projects\codex\polaris-restored-20261112\windows-checks\stage1-m4-profile-20261114-01\fixture",
+    );
+    let grant_base = Path::new(
+        r"D:\works\projects\codex\polaris-restored-20261112\windows-checks\stage1-m4-grant-native-20261114-01\fixture",
+    );
+    let allowed = manifest.fixture_root.parent().expect("fixture parent");
+    assert!(
+        allowed == old_base || allowed == grant_base,
+        "Unknown fixture scope"
     );
     let base = WindowsPinnedDirectory::open_existing(allowed).unwrap();
     let actual = Root::open(&manifest.fixture_root).unwrap();
     assert_eq!(manifest.fixture_root.parent(), Some(allowed));
     assert_eq!(manifest.root_a, manifest.fixture_root.join("root-a"));
     assert_eq!(manifest.root_b, manifest.fixture_root.join("root-b"));
+    if create_grant_fixture {
+        assert_eq!(allowed, grant_base);
+        assert!(
+            !manifest.root_a.exists() && !manifest.root_b.exists(),
+            "Fresh roots required; no adoption"
+        );
+        WindowsPrivateRoot::create_new(&manifest.root_a).unwrap();
+        WindowsPrivateRoot::create_new(&manifest.root_b).unwrap();
+        WindowsPrivateRoot::create_new(&manifest.fixture_root.join("state")).unwrap();
+    }
     base.revalidate().unwrap();
     actual.pin.revalidate().unwrap();
     let mut names = Vec::new();
@@ -181,6 +202,43 @@ fn live_manifest() -> TestManifest {
     assert_eq!(manifest.profiles, names);
     assert_eq!(names.len(), 4);
     manifest
+}
+pub(in crate::windows) fn grant_fixture(create: bool) -> (TestManifest, ProfileLedger) {
+    let manifest = read_live_manifest(create);
+    assert_eq!(
+        manifest.fixture_root.parent(),
+        Some(Path::new(
+            r"D:\works\projects\codex\polaris-restored-20261112\windows-checks\stage1-m4-grant-native-20261114-01\fixture"
+        ))
+    );
+    let ledger =
+        ProfileLedger::open_inner(&manifest.fixture_root.join("state"), Namespace::Fixture)
+            .unwrap();
+    (manifest, ledger)
+}
+pub(in crate::windows) fn grant_fixture_bindings(ledger: &ProfileLedger) -> Vec<ProfileBinding> {
+    assert!(matches!(ledger.namespace, Namespace::Fixture));
+    ledger
+        .ledger
+        .profiles
+        .values()
+        .filter(|row| row.state != State::Deleted)
+        .map(|row| {
+            assert_eq!(
+                row.state,
+                State::Bound,
+                "Unconfirmed fixture profile retained"
+            );
+            ledger
+                .bind(
+                    Root::open(Path::new(&row.canonical_root)).unwrap(),
+                    row.clone(),
+                )
+                .unwrap()
+                .binding()
+                .unwrap()
+        })
+        .collect()
 }
 impl ProfileLedger {
     fn remove_fixture(&mut self, name: &str) -> io::Result<()> {
