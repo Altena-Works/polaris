@@ -1,0 +1,570 @@
+//! Durable exact DACL deltas. Runtime admission/CLI references are connected in
+//! the next M4-c cut; ordinary Windows execution remains gated meanwhile.
+mod acl;
+use super::{
+    preflight,
+    profiles::{BoundProfile, ProfileBinding, ProfileMode, Storage, Version},
+};
+use crate::SandboxError;
+use polaris_auth::protection::{
+    WindowsDirectorySecurity, WindowsFileIdentity, WindowsPinnedDirectory,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+};
+
+const FILE: &str = "windows-grants.json";
+const LOCK: &str = "windows-grants.lock";
+const MAX_GRANTS: usize = 4096;
+fn invalid(message: &str) -> io::Error {
+    io::Error::other(message.to_owned())
+}
+fn enforced(error: io::Error) -> SandboxError {
+    SandboxError::NotEnforced(error.to_string())
+}
+fn protection(error: polaris_auth::AuthError) -> io::Error {
+    io::Error::other(error.to_string())
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn key(id: WindowsFileIdentity) -> io::Result<String> {
+    Ok(hex(&Sha256::digest(serde_json::to_vec(&id)?)))
+}
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn operation_id() -> io::Result<String> {
+    let mut guid = windows_sys::core::GUID::from_u128(0);
+    let result = unsafe { windows_sys::Win32::System::Com::CoCreateGuid(&mut guid) };
+    if result < 0 {
+        return Err(invalid("Grant operation ID creation failed"));
+    }
+    Ok(format!(
+        "{:08x}{:04x}{:04x}{}",
+        guid.data1,
+        guid.data2,
+        guid.data3,
+        hex(&guid.data4)
+    ))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GrantState {
+    Prepared,
+    Applied,
+    Revoking,
+    Revoked,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Right {
+    ReadExecute,
+    Modify,
+}
+impl Right {
+    fn mask(self) -> u32 {
+        match self {
+            Self::ReadExecute => acl::READ_EXECUTE,
+            Self::Modify => acl::MODIFY,
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Root {
+    path: PathBuf,
+    identity: WindowsFileIdentity,
+    baseline: acl::Descriptor,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    id: String,
+    sequence: u64,
+    root: String,
+    profile: ProfileBinding,
+    sid: Vec<u8>,
+    right: Right,
+    state: GrantState,
+    before_digest: [u8; 32],
+    original_before: acl::Descriptor,
+    delta: Option<Vec<u8>>,
+    transition_before: acl::Descriptor,
+    after_digest: [u8; 32],
+}
+impl Entry {
+    fn transition_after(&self) -> io::Result<acl::Descriptor> {
+        let mut after = self.transition_before.clone();
+        if let Some(delta) = &self.delta {
+            match self.state {
+                GrantState::Prepared | GrantState::Applied => after = after.add(delta)?,
+                GrantState::Revoking | GrantState::Revoked => {
+                    let positions: Vec<_> = after
+                        .aces
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, ace)| *ace == delta)
+                        .map(|(i, _)| i)
+                        .collect();
+                    if positions.len() != 1 {
+                        return Err(invalid("Grant delta cannot be uniquely removed"));
+                    }
+                    after.aces.remove(positions[0]);
+                    after.validate()?;
+                }
+            }
+        }
+        Ok(after)
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    schema_version: u32,
+    roots: BTreeMap<String, Root>,
+    grants: BTreeMap<String, Entry>,
+}
+impl Journal {
+    fn empty() -> Self {
+        Self {
+            schema_version: 1,
+            roots: BTreeMap::new(),
+            grants: BTreeMap::new(),
+        }
+    }
+    fn validate(&self) -> io::Result<()> {
+        if self.schema_version != 1
+            || self.grants.len() > MAX_GRANTS
+            || self.roots.len() > MAX_GRANTS
+        {
+            return Err(invalid("Unsupported grant journal schema or capacity"));
+        }
+        for (name, root) in &self.roots {
+            if !root.identity.is_valid() || key(root.identity)? != *name || !root.path.is_absolute()
+            {
+                return Err(invalid("Grant root identity is invalid"));
+            }
+            root.baseline.validate()?;
+            if !self.grants.values().any(|entry| entry.root == *name) {
+                return Err(invalid("Orphan grant root record"));
+            }
+        }
+        let mut pending = BTreeMap::new();
+        let mut active = std::collections::BTreeSet::new();
+        let mut sequences = std::collections::BTreeSet::new();
+        for (id, entry) in &self.grants {
+            if !valid_id(id)
+                || id != &entry.id
+                || !self.roots.contains_key(&entry.root)
+                || !entry.profile.root_identity.is_valid()
+                || !entry.profile.folder_identity.is_valid()
+                || !entry.profile.sid.starts_with("S-1-15-2-")
+                || entry.profile.name.len() > 64
+                || entry.sequence == 0
+                || !sequences.insert(entry.sequence)
+                || acl::sid_text(&entry.sid)? != entry.profile.sid
+                || entry.delta.as_ref().is_some_and(|delta| {
+                    !acl::allow(&entry.sid, entry.right.mask())
+                        .is_ok_and(|expected| expected == *delta)
+                })
+                || !acl::valid_sid(&entry.sid)
+            {
+                return Err(invalid("Invalid grant profile or exact delta binding"));
+            }
+            entry.transition_before.validate()?;
+            let baseline = &self.roots[&entry.root].baseline;
+            if entry.delta.is_none()
+                && !baseline
+                    .aces
+                    .contains(&acl::allow(&entry.sid, entry.right.mask())?)
+            {
+                return Err(invalid("Unowned existing ACE is absent from the baseline"));
+            }
+            if entry.state != GrantState::Revoked
+                && !active.insert((
+                    entry.root.clone(),
+                    entry.profile.sid.clone(),
+                    entry.right.mask(),
+                ))
+            {
+                return Err(invalid(
+                    "Duplicate active grant for the same SID and root rights",
+                ));
+            }
+            if entry.transition_after()?.digest()? != entry.after_digest {
+                return Err(invalid("Grant transition digest differs"));
+            }
+            if entry.original_before.digest()? != entry.before_digest
+                || (matches!(entry.state, GrantState::Prepared | GrantState::Applied)
+                    && entry.transition_before.digest()? != entry.before_digest)
+            {
+                return Err(invalid("Grant before descriptor digest differs"));
+            }
+            if matches!(entry.state, GrantState::Prepared | GrantState::Revoking)
+                && pending.insert(&entry.root, id).is_some()
+            {
+                return Err(invalid("Multiple unresolved mutations for the same root"));
+            }
+        }
+        Ok(())
+    }
+    fn expected(&self, root: &str, exclude: Option<&str>) -> io::Result<acl::Descriptor> {
+        let mut descriptor = self
+            .roots
+            .get(root)
+            .ok_or_else(|| invalid("Missing grant root"))?
+            .baseline
+            .clone();
+        let mut entries: Vec<_> = self
+            .grants
+            .values()
+            .filter(|entry| {
+                entry.root == root
+                    && Some(entry.id.as_str()) != exclude
+                    && matches!(entry.state, GrantState::Applied | GrantState::Revoking)
+            })
+            .collect();
+        entries.sort_by_key(|entry| entry.sequence);
+        for entry in entries {
+            if let Some(delta) = &entry.delta {
+                descriptor = descriptor.add(delta)?;
+            }
+        }
+        Ok(descriptor)
+    }
+    fn pending(&self, root: &str) -> bool {
+        self.grants.values().any(|entry| {
+            entry.root == root && matches!(entry.state, GrantState::Prepared | GrantState::Revoking)
+        })
+    }
+}
+
+/// Public list output deliberately excludes SIDs, descriptors and credential state.
+#[derive(Clone, Debug)]
+pub struct GrantView {
+    pub id: String,
+    pub root: PathBuf,
+    pub state: GrantState,
+}
+/// Exclusive private journal owner. The profile owner separately serializes
+/// grant mutations against its live process jobs, including pending cleanup.
+pub struct GrantJournal {
+    storage: Storage,
+    journal: Journal,
+    snapshot: Option<(Vec<u8>, Version)>,
+}
+impl GrantJournal {
+    pub fn open(state_directory: &Path) -> Result<Self, SandboxError> {
+        preflight()?;
+        Self::open_inner(state_directory).map_err(enforced)
+    }
+    fn open_inner(path: &Path) -> io::Result<Self> {
+        let storage = Storage::open_named(path, FILE, LOCK)?;
+        let snapshot = storage.read()?;
+        let journal = match &snapshot {
+            Some((body, _)) => serde_json::from_slice(body)?,
+            None => Journal::empty(),
+        };
+        journal.validate()?;
+        Ok(Self {
+            storage,
+            journal,
+            snapshot,
+        })
+    }
+    fn verify(&self) -> io::Result<()> {
+        if self.storage.read()? != self.snapshot {
+            return Err(invalid("Grant journal generation changed"));
+        }
+        self.journal.validate()
+    }
+    fn save(&mut self) -> io::Result<()> {
+        self.journal.validate()?;
+        self.snapshot = self.storage.publish(&self.journal, &self.snapshot)?;
+        Ok(())
+    }
+    pub fn list(&self) -> Result<Vec<GrantView>, SandboxError> {
+        self.verify().map_err(enforced)?;
+        Ok(self
+            .journal
+            .grants
+            .values()
+            .map(|entry| GrantView {
+                id: entry.id.clone(),
+                root: self.journal.roots[&entry.root].path.clone(),
+                state: entry.state,
+            })
+            .collect())
+    }
+    pub fn ensure_project(&mut self, profile: &BoundProfile) -> Result<String, SandboxError> {
+        let right = match profile.mode() {
+            ProfileMode::ReadOnly => Right::ReadExecute,
+            ProfileMode::WorkspaceWrite => Right::Modify,
+        };
+        self.ensure(profile, profile.root(), right)
+            .map_err(enforced)
+    }
+    /// Only a trusted user-config/helper-stage owner may supply this pin; it
+    /// must never come from model output, PATH, or project configuration.
+    pub fn ensure_readable(
+        &mut self,
+        profile: &BoundProfile,
+        root: &WindowsPinnedDirectory,
+    ) -> Result<String, SandboxError> {
+        self.ensure(profile, root, Right::ReadExecute)
+            .map_err(enforced)
+    }
+    fn ensure(
+        &mut self,
+        profile: &BoundProfile,
+        pin: &WindowsPinnedDirectory,
+        right: Right,
+    ) -> io::Result<String> {
+        preflight().map_err(|error| invalid(&error.to_string()))?;
+        let _mutation = profile.begin_mutation()?;
+        self.verify()?;
+        let binding = profile.binding()?;
+        let root_key = key(pin.identity())?;
+        if self.journal.pending(&root_key) {
+            return Err(invalid(
+                "Grant root has an unresolved transition; reconcile first",
+            ));
+        }
+        let handle = pin.open_security().map_err(protection)?;
+        let current = acl::read(&handle)?;
+        let path = PathBuf::from(super::profiles::canonical(pin)?);
+        if let Some(root) = self.journal.roots.get(&root_key)
+            && (root.path != path
+                || root.identity != pin.identity()
+                || self.journal.expected(&root_key, None)? != current)
+        {
+            return Err(invalid(
+                "Grant root descriptor/identity drift; no repair performed",
+            ));
+        }
+        if let Some(entry) = self.journal.grants.values().find(|entry| {
+            entry.root == root_key
+                && entry.profile == binding
+                && entry.right == right
+                && entry.state == GrantState::Applied
+        }) {
+            return Ok(entry.id.clone());
+        }
+        if self.journal.grants.len() >= MAX_GRANTS {
+            return Err(invalid("Grant journal is full"));
+        }
+        let sid = profile.sid_bytes()?;
+        if current.has_excess(&sid, right.mask()) {
+            return Err(invalid(
+                "Existing profile permissions exceed the requested root rights",
+            ));
+        }
+        let root = self.journal.roots.get(&root_key).cloned().unwrap_or(Root {
+            path,
+            identity: pin.identity(),
+            baseline: current.clone(),
+        });
+        root.baseline.validate()?;
+        let ace = acl::allow(&sid, right.mask())?;
+        let delta = (!root.baseline.aces.contains(&ace)).then_some(ace);
+        let after = match &delta {
+            Some(delta) => current.add(delta)?,
+            None => current.clone(),
+        };
+        let id = operation_id()?;
+        if self.journal.grants.contains_key(&id) {
+            return Err(invalid("Grant operation ID collision"));
+        }
+        let sequence = self
+            .journal
+            .grants
+            .values()
+            .map(|entry| entry.sequence)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| invalid("Grant sequence overflow"))?;
+        let entry = Entry {
+            id: id.clone(),
+            sequence,
+            root: root_key.clone(),
+            profile: binding,
+            sid,
+            right,
+            state: GrantState::Prepared,
+            before_digest: current.digest()?,
+            original_before: current.clone(),
+            delta,
+            transition_before: current,
+            after_digest: after.digest()?,
+        };
+        self.journal.roots.insert(root_key, root);
+        self.journal.grants.insert(id.clone(), entry);
+        self.save()?;
+        fail_point("grant_before_acl")?;
+        self.reconcile_mutation(&id, profile, &handle)?;
+        Ok(id)
+    }
+    fn bound_handle(
+        &self,
+        entry: &Entry,
+        profile: &BoundProfile,
+    ) -> io::Result<WindowsDirectorySecurity> {
+        if profile.binding()? != entry.profile {
+            return Err(invalid("Grant profile generation differs"));
+        }
+        let root = self
+            .journal
+            .roots
+            .get(&entry.root)
+            .ok_or_else(|| invalid("Missing grant root"))?;
+        let pin = WindowsPinnedDirectory::open_existing(&root.path).map_err(protection)?;
+        if pin.identity() != root.identity
+            || Path::new(&super::profiles::canonical(&pin)?) != root.path
+        {
+            return Err(invalid("Grant root identity/path changed"));
+        }
+        pin.open_security().map_err(protection)
+    }
+    /// Resolve only the two recorded sides of a transition; unknown drift is an error.
+    pub fn reconcile(&mut self, id: &str, profile: &BoundProfile) -> Result<(), SandboxError> {
+        (|| -> io::Result<()> {
+            preflight().map_err(|e| invalid(&e.to_string()))?;
+            let _mutation = profile.begin_mutation()?;
+            self.verify()?;
+            let entry = self
+                .journal
+                .grants
+                .get(id)
+                .cloned()
+                .ok_or_else(|| invalid("Unknown grant ID"))?;
+            let handle = self.bound_handle(&entry, profile)?;
+            self.reconcile_mutation(id, profile, &handle)
+        })()
+        .map_err(enforced)
+    }
+    fn reconcile_mutation(
+        &mut self,
+        id: &str,
+        profile: &BoundProfile,
+        handle: &WindowsDirectorySecurity,
+    ) -> io::Result<()> {
+        profile.verify()?;
+        self.verify()?;
+        let entry = self
+            .journal
+            .grants
+            .get(id)
+            .cloned()
+            .ok_or_else(|| invalid("Unknown grant ID"))?;
+        let root = &self.journal.roots[&entry.root];
+        if handle.identity() != root.identity {
+            return Err(invalid("Grant handle identity changed"));
+        }
+        match entry.state {
+            GrantState::Applied | GrantState::Revoked => {
+                if acl::read(handle)? != self.journal.expected(&entry.root, None)? {
+                    return Err(invalid("Grant descriptor drift; no repair performed"));
+                }
+                return Ok(());
+            }
+            GrantState::Prepared | GrantState::Revoking => {}
+        }
+        let after = entry.transition_after()?;
+        let expected_other = self.journal.expected(&entry.root, Some(id))?;
+        if (entry.state == GrantState::Prepared && expected_other != entry.transition_before)
+            || (entry.state == GrantState::Revoking && expected_other != after)
+        {
+            return Err(invalid(
+                "Recorded grant transition conflicts with other grants",
+            ));
+        }
+        let current = acl::read(handle)?;
+        if current != entry.transition_before && current != after {
+            return Err(invalid("Unknown descriptor drift during grant recovery"));
+        }
+        // Retry the recorded inheritable delta even when the root is already
+        // at the after-side: an interrupted SDK call may not have completed
+        // propagation to existing children. Unowned preexisting ACEs are untouched.
+        if entry.delta.is_some() {
+            acl::write(handle, &current, &after)?;
+        }
+        fail_point("grant_after_acl")?;
+        handle.revalidate().map_err(protection)?;
+        profile.verify()?;
+        if acl::read(handle)? != after {
+            return Err(invalid("Grant readback changed before publication"));
+        }
+        fail_point("grant_before_publication")?;
+        self.journal.grants.get_mut(id).expect("known grant").state =
+            if entry.state == GrantState::Prepared {
+                GrantState::Applied
+            } else {
+                GrantState::Revoked
+            };
+        self.save()
+    }
+    /// The caller must display the returned list target and obtain explicit user
+    /// confirmation before invoking revoke. No prompt/provider is consulted here.
+    pub fn revoke(&mut self, id: &str, profile: &BoundProfile) -> Result<(), SandboxError> {
+        (|| -> io::Result<()> {
+            preflight().map_err(|error| invalid(&error.to_string()))?;
+            let _mutation = profile.begin_mutation()?;
+            self.verify()?;
+            let mut entry = self
+                .journal
+                .grants
+                .get(id)
+                .cloned()
+                .ok_or_else(|| invalid("Unknown grant ID"))?;
+            let handle = self.bound_handle(&entry, profile)?;
+            if matches!(entry.state, GrantState::Revoking | GrantState::Revoked) {
+                return self.reconcile_mutation(id, profile, &handle);
+            }
+            if self.journal.grants.values().any(|other| {
+                other.root == entry.root
+                    && other.id != id
+                    && matches!(other.state, GrantState::Prepared | GrantState::Revoking)
+            }) {
+                return Err(invalid("Grant root has another unresolved transition"));
+            }
+            let current = acl::read(&handle)?;
+            let with_grant = if entry.state == GrantState::Prepared {
+                entry.transition_after()?
+            } else {
+                self.journal.expected(&entry.root, None)?
+            };
+            let after = self.journal.expected(&entry.root, Some(id))?;
+            if current != with_grant && !(entry.state == GrantState::Prepared && current == after) {
+                return Err(invalid("Descriptor drift before revoke; no changes made"));
+            }
+            entry.state = GrantState::Revoking;
+            entry.transition_before = with_grant;
+            entry.after_digest = after.digest()?;
+            self.journal.grants.insert(id.to_owned(), entry);
+            self.save()?;
+            fail_point("grant_revoke_prepared")?;
+            self.reconcile_mutation(id, profile, &handle)
+        })()
+        .map_err(enforced)
+    }
+}
+fn fail_point(_name: &str) -> io::Result<()> {
+    #[cfg(test)]
+    if std::env::var("POLARIS_WINDOWS_GRANT_FAIL_POINT").as_deref() == Ok(_name) {
+        std::process::exit(37);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

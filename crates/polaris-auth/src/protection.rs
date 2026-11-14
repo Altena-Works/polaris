@@ -33,12 +33,12 @@ pub use windows_home::{
 
 #[cfg(windows)]
 pub use windows::{
-    WindowsFamilyDirectory, WindowsFamilyEntry, WindowsFamilyFile, WindowsFamilyMetadata,
+    WindowsDirectorySecurity, WindowsFileIdentity, WindowsFileLock, WindowsPinnedDirectory,
+    WindowsPinnedFile, WindowsPrivateRoot,
 };
 #[cfg(windows)]
 pub use windows::{
-    WindowsFileIdentity, WindowsFileLock, WindowsPinnedDirectory, WindowsPinnedFile,
-    WindowsPrivateRoot,
+    WindowsFamilyDirectory, WindowsFamilyEntry, WindowsFamilyFile, WindowsFamilyMetadata,
 };
 #[cfg(windows)]
 pub use windows::{WindowsSqliteFile, WindowsSqliteMapping, WindowsSqliteRangeLock};
@@ -51,7 +51,7 @@ mod windows {
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::mem::{size_of, zeroed};
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
     use std::ptr::{null, null_mut};
@@ -433,6 +433,51 @@ mod windows {
     }
 
     impl WindowsPinnedDirectory {
+        /// Request READ_CONTROL/WRITE_DAC on this exact retained directory.
+        /// No descriptor is changed here; the host owner must journal its delta.
+        pub fn open_security(&self) -> Result<WindowsDirectorySecurity, AuthError> {
+            self.revalidate()?;
+            let parent = self.0.parent.as_ref().ok_or(AuthError::Protection)?;
+            let mut path = vec![0; 32768];
+            let length = unsafe {
+                GetFinalPathNameByHandleW(
+                    self.as_raw_handle(),
+                    path.as_mut_ptr(),
+                    path.len() as u32,
+                    VOLUME_NAME_GUID,
+                )
+            };
+            if length == 0 {
+                return Err(native_error());
+            }
+            if length as usize >= path.len() {
+                return Err(AuthError::Protection);
+            }
+            path.truncate(length as usize);
+            let start = path
+                .iter()
+                .rposition(|c| *c == b'\\' as u16)
+                .ok_or(AuthError::Protection)?
+                + 1;
+            if start == path.len() {
+                return Err(AuthError::Protection);
+            }
+            let name = OsString::from_wide(&path[start..]);
+            let handle = relative(
+                parent,
+                &name,
+                true,
+                false,
+                DIRECTORY_ACCESS | 0x0006_0001, // READ_CONTROL, WRITE_DAC, list for inheritance propagation
+                null_mut(),
+            )?;
+            let value = WindowsDirectorySecurity {
+                directory: self.clone(),
+                handle,
+            };
+            value.revalidate()?;
+            Ok(value)
+        }
         pub fn open_existing(path: &Path) -> Result<Self, AuthError> {
             Self::open_existing_access(path, false)
         }
@@ -811,6 +856,30 @@ mod windows {
         )
     }
 
+    /// A no-follow, nonmovable directory capability for journaled DACL changes.
+    pub struct WindowsDirectorySecurity {
+        directory: WindowsPinnedDirectory,
+        handle: OwnedHandle,
+    }
+    impl WindowsDirectorySecurity {
+        pub fn identity(&self) -> WindowsFileIdentity {
+            self.directory.identity()
+        }
+        pub fn revalidate(&self) -> Result<(), AuthError> {
+            self.directory.revalidate()?;
+            if identity(self.handle.as_raw_handle(), true)? != self.directory.identity()
+                || final_guid(self.handle.as_raw_handle())? != self.directory.0.volume_guid
+            {
+                return Err(AuthError::Protection);
+            }
+            Ok(())
+        }
+    }
+    impl AsRawHandle for WindowsDirectorySecurity {
+        fn as_raw_handle(&self) -> HANDLE {
+            self.handle.as_raw_handle()
+        }
+    }
     #[derive(Clone)]
     pub struct WindowsPrivateRoot {
         directory: WindowsPinnedDirectory,

@@ -16,8 +16,8 @@ use std::io::{self, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Isolation::{
@@ -32,7 +32,7 @@ const LOCK: &str = "windows-profiles.lock";
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_PROFILES: usize = 4096;
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
-type Version = (WindowsFileIdentity, u64, i64, i64);
+pub(super) type Version = (WindowsFileIdentity, u64, i64, i64);
 
 fn invalid(message: &str) -> io::Error {
     io::Error::other(message.to_owned())
@@ -141,7 +141,7 @@ impl Root {
         })
     }
 }
-fn canonical(pin: &WindowsPinnedDirectory) -> io::Result<String> {
+pub(super) fn canonical(pin: &WindowsPinnedDirectory) -> io::Result<String> {
     pin.revalidate().map_err(protection)?;
     let mut buffer = vec![0; 32768];
     // SAFETY: retained no-follow directory handle and bounded writable buffer.
@@ -342,18 +342,32 @@ impl Ledger {
         Ok(())
     }
 }
-struct Storage {
+pub(super) struct Storage {
     directory: WindowsFamilyDirectory,
     _lock: WindowsFamilyFile,
+    name: &'static str,
+    activity: Mutex<Activity>,
+}
+#[derive(Default)]
+struct Activity {
+    jobs: usize,
+    mutating: bool,
 }
 impl Storage {
     fn open(path: &Path) -> io::Result<Self> {
+        Self::open_named(path, LEDGER, LOCK)
+    }
+    pub(super) fn open_named(
+        path: &Path,
+        name: &'static str,
+        lock_name: &'static str,
+    ) -> io::Result<Self> {
         let directory = WindowsFamilyDirectory::open_existing(path).map_err(protection)?;
-        let lock = match directory.open_file(OsStr::new(LOCK), true, false) {
+        let lock = match directory.open_file(OsStr::new(lock_name), true, false) {
             Ok(file) => file,
             Err(AuthError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
                 let file = directory
-                    .open_file(OsStr::new(LOCK), true, true)
+                    .open_file(OsStr::new(lock_name), true, true)
                     .map_err(protection)?;
                 file.sync_all()?;
                 directory.sync_all().map_err(protection)?;
@@ -367,12 +381,14 @@ impl Storage {
         Ok(Self {
             directory,
             _lock: lock,
+            name,
+            activity: Mutex::new(Activity::default()),
         })
     }
-    fn read(&self) -> io::Result<Option<(Vec<u8>, Version)>> {
+    pub(super) fn read(&self) -> io::Result<Option<(Vec<u8>, Version)>> {
         self.directory.revalidate().map_err(protection)?;
         self._lock.version()?;
-        let mut file = match self.directory.open_mutable_file(OsStr::new(LEDGER)) {
+        let mut file = match self.directory.open_mutable_file(OsStr::new(self.name)) {
             Ok(file) => file,
             Err(AuthError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(protection(e)),
@@ -389,9 +405,9 @@ impl Storage {
         self.directory.revalidate().map_err(protection)?;
         Ok(Some((bytes, version)))
     }
-    fn publish(
+    pub(super) fn publish<T: Serialize>(
         &self,
-        ledger: &Ledger,
+        ledger: &T,
         expected: &Option<(Vec<u8>, Version)>,
     ) -> io::Result<Option<(Vec<u8>, Version)>> {
         if self.read()? != *expected {
@@ -402,7 +418,8 @@ impl Storage {
             return Err(invalid("Profile ledger exceeds 1 MiB"));
         }
         let temporary = OsString::from(format!(
-            "windows-profiles-{}-{}.tmp",
+            "{}-{}-{}.tmp",
+            self.name,
             std::process::id(),
             TEMPORARY.fetch_add(1, Ordering::Relaxed)
         ));
@@ -414,7 +431,7 @@ impl Storage {
         file.sync_all()?;
         drop(file);
         self.directory
-            .replace(&temporary, OsStr::new(LEDGER))
+            .replace(&temporary, OsStr::new(self.name))
             .map_err(protection)?;
         self.directory.sync_all().map_err(protection)?;
         let readback = self.read()?;
@@ -581,7 +598,76 @@ pub(super) struct ProfileEnvironment {
 /// ledger lock/root/profile pins stay live until the entire job is confirmed gone.
 #[derive(Clone)]
 pub struct BoundProfile(Arc<Lease>);
+pub(super) struct ProfileJobLease {
+    profile: BoundProfile,
+}
+impl Drop for ProfileJobLease {
+    fn drop(&mut self) {
+        let mut activity = super::lock(&self.profile.0.storage.activity);
+        activity.jobs -= 1;
+    }
+}
+pub(super) struct ProfileMutation {
+    storage: Arc<Storage>,
+}
+impl Drop for ProfileMutation {
+    fn drop(&mut self) {
+        super::lock(&self.storage.activity).mutating = false;
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileBinding {
+    pub name: String,
+    pub mode: ProfileMode,
+    pub root_digest: [u8; 32],
+    pub root_identity: WindowsFileIdentity,
+    pub sid: String,
+    pub folder_identity: WindowsFileIdentity,
+}
 impl BoundProfile {
+    pub(super) fn begin_mutation(&self) -> io::Result<ProfileMutation> {
+        self.verify()?;
+        let mut activity = super::lock(&self.0.storage.activity);
+        if activity.jobs != 0 || activity.mutating {
+            return Err(invalid("Profile has live children or an active mutation"));
+        }
+        activity.mutating = true;
+        Ok(ProfileMutation {
+            storage: self.0.storage.clone(),
+        })
+    }
+    pub(super) fn begin_job(&self) -> io::Result<ProfileJobLease> {
+        self.verify()?;
+        let mut activity = super::lock(&self.0.storage.activity);
+        if activity.mutating {
+            return Err(invalid("Profile grant mutation is active"));
+        }
+        activity.jobs = activity
+            .jobs
+            .checked_add(1)
+            .ok_or_else(|| invalid("Profile job capacity exceeded"))?;
+        Ok(ProfileJobLease {
+            profile: self.clone(),
+        })
+    }
+    pub fn binding(&self) -> io::Result<ProfileBinding> {
+        self.verify()?;
+        Ok(ProfileBinding {
+            name: self.name().to_owned(),
+            mode: self.mode(),
+            root_digest: self.0.record.root_digest,
+            root_identity: self.0.record.root_identity,
+            sid: self.0.record.sid.clone(),
+            folder_identity: self.0.folder.identity(),
+        })
+    }
+    pub(super) fn sid_bytes(&self) -> io::Result<Vec<u8>> {
+        self.verify()?;
+        let pointer = self.0.sid.pointer();
+        let length = unsafe { GetLengthSid(pointer) } as usize;
+        Ok(unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), length) }.to_vec())
+    }
     pub fn name(&self) -> &str {
         &self.0.record.name
     }

@@ -26,6 +26,7 @@ use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::*;
 
+pub mod grants;
 pub mod profiles;
 
 const TICK: Duration = Duration::from_millis(20);
@@ -391,6 +392,7 @@ struct Owned {
     problem: Option<String>,
     _profile: Option<profiles::BoundProfile>,
     _profile_environment: Option<profiles::ProfileEnvironment>,
+    _profile_job: Option<profiles::ProfileJobLease>,
 }
 impl Owned {
     fn problem(&mut self, error: impl std::fmt::Display) {
@@ -630,6 +632,13 @@ fn run_native(
         None => crate::child_environment::windows_block()?,
     };
     let reservation = Reservation::acquire()?;
+    let profile_job = profile
+        .as_ref()
+        .map(profiles::BoundProfile::begin_job)
+        .transpose()
+        .map_err(|e| {
+            SandboxError::NotEnforced(format!("AppContainer job admission failed: {e}"))
+        })?;
     let job = new_job()
         .map_err(|e| SandboxError::NotEnforced(format!("Windows job setup failed: {e}")))?;
     let spawn_lock = lock(&SPAWN_LOCK);
@@ -707,6 +716,7 @@ fn run_native(
             problem: None,
             _profile: profile,
             _profile_environment: profile_environment,
+            _profile_job: profile_job,
         }),
     };
     drop(primary);
