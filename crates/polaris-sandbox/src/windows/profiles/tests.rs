@@ -8,6 +8,28 @@ fn fixture() -> tempfile::TempDir {
         .unwrap_or_else(std::env::temp_dir);
     tempfile::tempdir_in(root).unwrap()
 }
+#[test]
+fn windows_profile_unit_hresult_preserves_win32_absence_and_refusal() {
+    for code in [2u32, 3] {
+        let error = hresult((0x8007_0000 | code) as i32).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(error.raw_os_error(), Some(code as i32));
+    }
+    assert_eq!(
+        hresult(0x8007_0005u32 as i32).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        hresult(0x8007_00b7u32 as i32).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        hresult(0x8000_4005u32 as i32).unwrap_err().kind(),
+        io::ErrorKind::Other
+    );
+    assert!(hresult(0).is_ok());
+    assert!(hresult(1).is_ok());
+}
 fn identity() -> WindowsFileIdentity {
     serde_json::from_value(
         serde_json::json!({"volume":1,"file_id":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}),

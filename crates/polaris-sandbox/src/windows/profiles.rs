@@ -48,6 +48,12 @@ fn enforced(error: io::Error) -> SandboxError {
 }
 fn hresult(result: i32) -> io::Result<()> {
     if result < 0 {
+        let value = result as u32;
+        // Preserve Win32 error classification, notably folder absence after
+        // successful deletion. Other HRESULT facilities remain unknown errors.
+        if value & 0xffff_0000 == 0x8007_0000 && value & 0xffff != 0 {
+            return Err(io::Error::from_raw_os_error((value & 0xffff) as i32));
+        }
         Err(invalid(&format!(
             "AppContainer API failed (HRESULT 0x{:08x})",
             result as u32
