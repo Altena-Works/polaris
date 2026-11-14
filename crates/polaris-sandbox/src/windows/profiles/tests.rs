@@ -148,9 +148,9 @@ pub(in crate::windows) struct TestManifest {
     profiles: Vec<String>,
 }
 fn live_manifest() -> TestManifest {
-    read_live_manifest(false)
+    read_live_manifest(false, None)
 }
-fn read_live_manifest(create_grant_fixture: bool) -> TestManifest {
+fn read_live_manifest(create_grant_fixture: bool, expected_base: Option<&Path>) -> TestManifest {
     assert!(
         !super::super::current_process_in_job().unwrap(),
         "U5 must run outside the Codex outer job"
@@ -170,9 +170,18 @@ fn read_live_manifest(create_grant_fixture: bool) -> TestManifest {
     let grant_base = Path::new(
         r"D:\works\projects\codex\polaris-restored-20261112\windows-checks\stage1-m4-grant-native-20261114-01\fixture",
     );
+    let helper_base = Path::new(
+        r"D:\works\projects\codex\polaris-restored-20261112\windows-checks\stage1-m4-helper-native-20261114-01\fixture",
+    );
     let allowed = manifest.fixture_root.parent().expect("fixture parent");
+    if let Some(expected) = expected_base {
+        assert_eq!(
+            allowed, expected,
+            "Unexpected fixture scope before mutation"
+        );
+    }
     assert!(
-        allowed == old_base || allowed == grant_base,
+        allowed == old_base || allowed == grant_base || allowed == helper_base,
         "Unknown fixture scope"
     );
     let base = WindowsPinnedDirectory::open_existing(allowed).unwrap();
@@ -181,7 +190,7 @@ fn read_live_manifest(create_grant_fixture: bool) -> TestManifest {
     assert_eq!(manifest.root_a, manifest.fixture_root.join("root-a"));
     assert_eq!(manifest.root_b, manifest.fixture_root.join("root-b"));
     if create_grant_fixture {
-        assert_eq!(allowed, grant_base);
+        assert!(allowed == grant_base || allowed == helper_base);
         assert!(
             !manifest.root_a.exists() && !manifest.root_b.exists(),
             "Fresh roots required; no adoption"
@@ -204,13 +213,26 @@ fn read_live_manifest(create_grant_fixture: bool) -> TestManifest {
     manifest
 }
 pub(in crate::windows) fn grant_fixture(create: bool) -> (TestManifest, ProfileLedger) {
-    let manifest = read_live_manifest(create);
-    assert_eq!(
-        manifest.fixture_root.parent(),
-        Some(Path::new(
+    let manifest = read_live_manifest(create, None);
+    assert!(
+        [
+        Path::new(
             r"D:\works\projects\codex\polaris-restored-20261112\windows-checks\stage1-m4-grant-native-20261114-01\fixture"
-        ))
+        ),
+        Path::new(
+            r"D:\works\projects\codex\polaris-restored-20261112\windows-checks\stage1-m4-helper-native-20261114-01\fixture"
+        )].contains(&manifest.fixture_root.parent().unwrap())
     );
+    let ledger =
+        ProfileLedger::open_inner(&manifest.fixture_root.join("state"), Namespace::Fixture)
+            .unwrap();
+    (manifest, ledger)
+}
+pub(in crate::windows) fn helper_fixture(create: bool) -> (TestManifest, ProfileLedger) {
+    let base = Path::new(
+        r"D:\works\projects\codex\polaris-restored-20261112\windows-checks\stage1-m4-helper-native-20261114-01\fixture",
+    );
+    let manifest = read_live_manifest(create, Some(base));
     let ledger =
         ProfileLedger::open_inner(&manifest.fixture_root.join("state"), Namespace::Fixture)
             .unwrap();

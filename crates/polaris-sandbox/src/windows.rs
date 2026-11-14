@@ -861,6 +861,18 @@ fn run_native(
             _helper: helper,
         }),
     };
+    // Test PE only: keep stdin EOF pending for deterministic cancellation and
+    // host-abort probes. The ordinary child/job/worker path stays unchanged.
+    #[cfg(test)]
+    let _fixture_stdin_hold = if pending
+        .owned
+        .as_ref()
+        .is_some_and(|owner| owner._helper.is_some())
+    {
+        helper::live_tests::retain_stdin(&input, info.dwProcessId)?
+    } else {
+        None
+    };
     drop(primary);
     drop(attributes);
     drop(child_input);

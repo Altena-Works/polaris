@@ -360,4 +360,110 @@ mod tests {
             assert_eq!(std::fs::read_dir(&f.local).unwrap().count(), 0);
         }
     }
+    #[test]
+    fn windows_helper_host_unit_missing_permit_and_changed_policy_refuse_before_dispatch() {
+        let f = Fixture::new();
+        let stage = f.stage().unwrap();
+        let operation = Operation::Write {
+            path: f._dir.path().join("project").join("must-not-exist.txt"),
+            content: "BAD".into(),
+        };
+        let policy = SandboxPolicy::new(
+            SandboxMode::WorkspaceWrite,
+            &[f._dir.path().join("project")],
+        )
+        .unwrap();
+        assert!(
+            matches!(stage.run(&policy, None, operation.clone(), ||false, ||true), Err(SandboxError::NotEnforced(message)) if message.contains("execution permit"))
+        );
+        let policy = SandboxPolicy::new(SandboxMode::FullAccess, &[]).unwrap();
+        assert!(
+            matches!(stage.run(&policy, None, operation, ||false, ||true), Err(SandboxError::NotEnforced(message)) if message.contains("policy changed"))
+        );
+        assert!(
+            !f._dir
+                .path()
+                .join("project")
+                .join("must-not-exist.txt")
+                .exists()
+        );
+    }
+    #[test]
+    #[ignore = "Explicit frozen U5 helper runner with a normal primary token outside Codex"]
+    fn windows_helper_host_live_full_staging_roundtrip() {
+        windows::host_preflight().unwrap();
+        let _token = helper::HelperToken::current(true).expect("normal primary token required");
+        let f = Fixture::new();
+        let binary = PathBuf::from(
+            std::env::var_os("POLARIS_WINDOWS_HELPER_BINARY").expect("frozen real helper required"),
+        );
+        let stage = StagedHelper::stage_at(
+            f.entry.clone(),
+            &binary,
+            &f.local,
+            f.project.clone(),
+            SandboxMode::FullAccess,
+        )
+        .unwrap();
+        let policy = SandboxPolicy::new(SandboxMode::FullAccess, &[]).unwrap();
+        let path = f._dir.path().join("project").join("source.txt");
+        let invoke = |operation| {
+            let start = std::time::Instant::now();
+            let result = stage
+                .run(
+                    &policy,
+                    None,
+                    operation,
+                    || start.elapsed() > std::time::Duration::from_secs(15),
+                    || true,
+                )
+                .unwrap();
+            assert!(
+                result.control.pending.is_none() && result.control.problem.is_none(),
+                "{:?}",
+                result.control
+            );
+            assert_eq!(result.control.end, ControlledEnd::Exited);
+            assert!(result.control.status.is_some_and(|status| status.success()));
+            result.reply.unwrap()
+        };
+        assert!(matches!(
+            invoke(Operation::Write {
+                path: path.clone(),
+                content: "日本語\n".into()
+            }),
+            Outcome::Text(_)
+        ));
+        assert!(
+            matches!(invoke(Operation::Read {path:path.clone(),offset:0,limit:10}),Outcome::Text(value) if value.contains("日本語"))
+        );
+        assert!(matches!(
+            invoke(Operation::Edit {
+                path: path.clone(),
+                old: "日本語".into(),
+                new: "変更".into()
+            }),
+            Outcome::Text(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "変更\n");
+        assert!(matches!(
+            invoke(Operation::Edit {
+                path: path.clone(),
+                old: "absent".into(),
+                new: "BAD".into()
+            }),
+            Outcome::RequestError(_)
+        ));
+        let outside = f._dir.path().join("explicit-full-outside.txt");
+        assert!(matches!(
+            invoke(Operation::Write {
+                path: outside.clone(),
+                content: "explicit full".into()
+            }),
+            Outcome::Text(_)
+        ));
+        assert_eq!(std::fs::read_to_string(outside).unwrap(), "explicit full");
+        stage.verify().unwrap();
+        println!("HELPER_HOST_FULL_OK=5");
+    }
 }

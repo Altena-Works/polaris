@@ -17,6 +17,9 @@ use windows_sys::Win32::{
     System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken},
 };
 
+#[cfg(test)]
+pub(in crate::windows) mod live_tests;
+
 fn invalid(message: &str) -> io::Error {
     io::Error::other(message.to_owned())
 }

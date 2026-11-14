@@ -371,12 +371,12 @@ fn invariants(m: &TestManifest, profiles: &mut ProfileLedger) {
     );
 }
 
-#[derive(Serialize, Deserialize)]
-struct ObservedProcess {
+#[derive(Clone, Serialize, Deserialize)]
+pub(in crate::windows) struct ObservedProcess {
     pid: u32,
     birth: u64,
 }
-fn observe(pid: u32) -> ObservedProcess {
+pub(in crate::windows) fn observe(pid: u32) -> ObservedProcess {
     use windows_sys::Win32::System::Threading::*;
     let handle = unsafe {
         OpenProcess(
@@ -400,12 +400,19 @@ fn observe(pid: u32) -> ObservedProcess {
         },
         0
     );
+    assert_eq!(
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitForSingleObject(handle.as_raw_handle(), 0)
+        },
+        windows_sys::Win32::Foundation::WAIT_TIMEOUT,
+        "Observed original process is not live"
+    );
     ObservedProcess {
         pid,
         birth: (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime),
     }
 }
-fn dead(value: &ObservedProcess) {
+pub(in crate::windows) fn dead(value: &ObservedProcess) {
     use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::*};
     let handle = unsafe {
         OpenProcess(
@@ -426,6 +433,20 @@ fn dead(value: &ObservedProcess) {
             "Observed original descendant is still alive"
         );
     }
+}
+pub(in crate::windows) fn fixture_descriptor(pin: &WindowsPinnedDirectory) -> serde_json::Value {
+    serde_json::to_value(acl::read(&pin.open_security().unwrap()).unwrap()).unwrap()
+}
+pub(in crate::windows) fn fixture_runtime_refs(journal: &GrantJournal) -> (usize, usize) {
+    (
+        journal.journal.leases.len(),
+        journal
+            .journal
+            .leases
+            .values()
+            .filter(|row| !row.closed)
+            .count(),
+    )
 }
 fn abort_host(m: &TestManifest, profiles: &mut ProfileLedger) {
     let profile = profiles
