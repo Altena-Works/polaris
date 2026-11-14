@@ -62,8 +62,27 @@ pub(crate) fn windows_block() -> std::io::Result<Vec<u16>> {
 }
 
 #[cfg(windows)]
+pub(crate) fn windows_profile_block(
+    temp: &std::path::Path,
+    local: &std::path::Path,
+    roaming: &std::path::Path,
+) -> std::io::Result<Vec<u16>> {
+    windows_block_for(
+        |name| std::env::var_os(OsStr::new(name)),
+        Some((temp, local, roaming)),
+    )
+}
+
+#[cfg(windows)]
 fn windows_block_with(
     mut lookup: impl FnMut(&str) -> Option<OsString>,
+) -> std::io::Result<Vec<u16>> {
+    windows_block_for(&mut lookup, None)
+}
+#[cfg(windows)]
+fn windows_block_for(
+    mut lookup: impl FnMut(&str) -> Option<OsString>,
+    profile: Option<(&std::path::Path, &std::path::Path, &std::path::Path)>,
 ) -> std::io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
     // Explicit lookups only: no enumeration of host credentials or startup hooks.
@@ -75,11 +94,23 @@ fn windows_block_with(
         "NUMBER_OF_PROCESSORS",
         "PROCESSOR_ARCHITECTURE",
         "OS",
-        "TEMP",
-        "TMP",
     ] {
         if let Some(value) = lookup(name) {
             entries.push((name, value));
+        }
+    }
+    if let Some((temp, local, roaming)) = profile {
+        entries.extend([
+            ("TEMP", temp.as_os_str().to_owned()),
+            ("TMP", temp.as_os_str().to_owned()),
+            ("LOCALAPPDATA", local.as_os_str().to_owned()),
+            ("APPDATA", roaming.as_os_str().to_owned()),
+        ]);
+    } else {
+        for name in ["TEMP", "TMP"] {
+            if let Some(value) = lookup(name) {
+                entries.push((name, value));
+            }
         }
     }
     entries.sort_by_key(|(name, _)| name.to_ascii_uppercase());
@@ -107,6 +138,29 @@ fn windows_block_with(
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+    #[test]
+    fn windows_profile_environment_ignores_parent_appdata_and_temp() {
+        let mut asked = Vec::new();
+        let block = windows_block_for(
+            |name| {
+                asked.push(name.to_owned());
+                None
+            },
+            Some((
+                std::path::Path::new(r"C:\profile\Temp"),
+                std::path::Path::new(r"C:\profile"),
+                std::path::Path::new(r"C:\profile\RoamingState"),
+            )),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf16(&block).unwrap(),
+            "APPDATA=C:\\profile\\RoamingState\0LOCALAPPDATA=C:\\profile\0TEMP=C:\\profile\\Temp\0TMP=C:\\profile\\Temp\0\0"
+        );
+        for key in ["TEMP", "TMP", "APPDATA", "LOCALAPPDATA"] {
+            assert!(!asked.iter().any(|name| name == key));
+        }
+    }
     #[test]
     fn windows_block_is_sorted_filtered_and_double_terminated() {
         let mut asked = Vec::new();

@@ -19,6 +19,8 @@ landlock = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
+polaris-auth = { path = "../polaris-auth" }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -26,6 +26,8 @@ use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::*;
 
+pub mod profiles;
+
 const TICK: Duration = Duration::from_millis(20);
 const TERM_GRACE: Duration = Duration::from_millis(500);
 const KILL_GRACE: Duration = Duration::from_secs(2);
@@ -209,11 +211,11 @@ impl Attributes {
     fn pointer(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
         self.storage[0].0.as_mut_ptr().cast()
     }
-    fn new() -> io::Result<Self> {
+    fn new(count: u32) -> io::Result<Self> {
         let mut bytes = 0;
         // SAFETY: sizing call intentionally passes a null list.
         unsafe {
-            InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut bytes);
+            InitializeProcThreadAttributeList(null_mut(), count, 0, &mut bytes);
         }
         if io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
             || bytes == 0
@@ -228,7 +230,7 @@ impl Attributes {
         unsafe {
             bool_result(InitializeProcThreadAttributeList(
                 list.pointer(),
-                2,
+                count,
                 0,
                 &mut bytes,
             ))?;
@@ -236,7 +238,7 @@ impl Attributes {
         list.initialized = true;
         Ok(list)
     }
-    fn add<T>(&mut self, attribute: u32, values: &[T]) -> io::Result<()> {
+    fn add<T>(&mut self, attribute: u32, values: &[T]) -> Result<(), SandboxError> {
         // SAFETY: caller retains values until this list is deleted, not merely until CreateProcessW.
         unsafe {
             bool_result(UpdateProcThreadAttribute(
@@ -249,6 +251,11 @@ impl Attributes {
                 null(),
             ))
         }
+        .map_err(|error| {
+            SandboxError::NotEnforced(format!(
+                "Windows process attribute application failed: {error}"
+            ))
+        })
     }
 }
 impl Drop for Attributes {
@@ -382,6 +389,8 @@ struct Owned {
     stderr: Reader,
     stdin: Writer,
     problem: Option<String>,
+    _profile: Option<profiles::BoundProfile>,
+    _profile_environment: Option<profiles::ProfileEnvironment>,
 }
 impl Owned {
     fn problem(&mut self, error: impl std::fmt::Display) {
@@ -530,12 +539,67 @@ pub(crate) fn run_authorized(
     args: &[String],
     stdin: Option<&str>,
     cwd: Option<&Path>,
-    mut cancelled: impl FnMut() -> bool,
-    mut authorized: impl FnMut() -> bool,
+    cancelled: impl FnMut() -> bool,
+    authorized: impl FnMut() -> bool,
 ) -> Result<ControlledOutcome, SandboxError> {
     if policy.mode() != SandboxMode::FullAccess || policy.isolated_boundary().is_some() {
         return Err(SandboxError::UnsupportedPlatform);
     }
+    run_native(
+        RunSpec {
+            program,
+            args,
+            stdin,
+            cwd,
+            profile: None,
+        },
+        cancelled,
+        authorized,
+    )
+}
+
+/// Host-owned profile path; root ACE admission is provided by the grant owner.
+/// Ordinary confined entry stays disabled until that owner/helper are connected.
+pub fn run_profile_controlled(
+    profile: &profiles::BoundProfile,
+    program: &Path,
+    args: &[String],
+    stdin: Option<&str>,
+    cwd: Option<&Path>,
+    cancelled: impl FnMut() -> bool,
+    authorized: impl FnMut() -> bool,
+) -> Result<ControlledOutcome, SandboxError> {
+    run_native(
+        RunSpec {
+            program,
+            args,
+            stdin,
+            cwd: Some(cwd.unwrap_or(profile.canonical_root())),
+            profile: Some(profile.clone()),
+        },
+        cancelled,
+        authorized,
+    )
+}
+struct RunSpec<'a> {
+    program: &'a Path,
+    args: &'a [String],
+    stdin: Option<&'a str>,
+    cwd: Option<&'a Path>,
+    profile: Option<profiles::BoundProfile>,
+}
+fn run_native(
+    spec: RunSpec<'_>,
+    mut cancelled: impl FnMut() -> bool,
+    mut authorized: impl FnMut() -> bool,
+) -> Result<ControlledOutcome, SandboxError> {
+    let RunSpec {
+        program,
+        args,
+        stdin,
+        cwd,
+        profile,
+    } = spec;
     preflight()?;
     if crate::broker::from_environment()?.is_some() {
         return Err(SandboxError::NotEnforced(
@@ -552,7 +616,19 @@ pub(crate) fn run_authorized(
     let application = wide(program.as_os_str())?;
     let mut command = command_line(program, args)?;
     let directory = cwd.map(|path| wide(path.as_os_str())).transpose()?;
-    let environment = crate::child_environment::windows_block()?;
+    let profile_environment = profile
+        .as_ref()
+        .map(|profile| profile.environment())
+        .transpose()
+        .map_err(|e| {
+            SandboxError::NotEnforced(format!("AppContainer environment unavailable: {e}"))
+        })?;
+    let environment = match &profile_environment {
+        Some(env) => {
+            crate::child_environment::windows_profile_block(&env.temp, &env.local, &env.roaming)?
+        }
+        None => crate::child_environment::windows_block()?,
+    };
     let reservation = Reservation::acquire()?;
     let job = new_job()
         .map_err(|e| SandboxError::NotEnforced(format!("Windows job setup failed: {e}")))?;
@@ -563,10 +639,18 @@ pub(crate) fn run_authorized(
     // Buffers precede the list so their storage remains alive through Delete.
     let handles = [raw(&child_input), raw(&child_output), raw(&child_error)];
     let jobs = [raw(&job)];
-    let mut attributes = Attributes::new()
+    let capabilities = profile
+        .as_ref()
+        .map(|profile| profile.security_capabilities().map(|caps| [caps]))
+        .transpose()
+        .map_err(|e| SandboxError::NotEnforced(format!("AppContainer binding unavailable: {e}")))?;
+    let mut attributes = Attributes::new(if capabilities.is_some() { 3 } else { 2 })
         .map_err(|e| SandboxError::NotEnforced(format!("Windows attribute setup failed: {e}")))?;
     attributes.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
     attributes.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+    if let Some(capabilities) = &capabilities {
+        attributes.add(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, capabilities)?;
+    }
     if cancelled() {
         return Ok(before_spawn());
     }
@@ -600,7 +684,12 @@ pub(crate) fn run_authorized(
         )
     };
     if created == 0 {
-        return Err(io::Error::last_os_error().into());
+        let error = io::Error::last_os_error();
+        return Err(if profile.is_some() {
+            SandboxError::NotEnforced(format!("AppContainer startup failed: {error}"))
+        } else {
+            SandboxError::Io(error)
+        });
     }
     // Install the unwind guard before starting workers or calling user callbacks.
     let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
@@ -616,6 +705,8 @@ pub(crate) fn run_authorized(
             stderr: Reader::default(),
             stdin: Writer::default(),
             problem: None,
+            _profile: profile,
+            _profile_environment: profile_environment,
         }),
     };
     drop(primary);

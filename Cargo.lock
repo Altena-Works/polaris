@@ -1822,8 +1822,10 @@ version = "0.3.0-rc"
 dependencies = [
  "landlock",
  "libc",
+ "polaris-auth",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
