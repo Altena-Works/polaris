@@ -2,7 +2,7 @@
 use ratatui::{
     Frame, Terminal,
     backend::Backend,
-    crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers},
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -161,7 +161,7 @@ pub(crate) async fn callback(
                 if crate::signal::pending_linux_process_shutdown().is_some() {
                     return Err(AuthError::Denied("cancelled".into()));
                 }
-                if !event::poll(Duration::ZERO)? { continue; }
+                if !crate::terminal::poll(Duration::ZERO)? { continue; }
                 match action(crate::terminal::read_event()?, link, &url, scroll, &mut click) {
                     Action::Cancel => return Err(AuthError::Denied("cancelled".into())),
                     Action::Copy => {
@@ -207,9 +207,9 @@ pub(super) async fn browser_cancel_with(
 }
 
 pub(crate) async fn browser_cancel() {
-    use ratatui::crossterm::event::{self, Event};
+    use ratatui::crossterm::event::Event;
     browser_cancel_with(|| {
-        if !event::poll(Duration::ZERO)? {
+        if !crate::terminal::poll(Duration::ZERO)? {
             return Ok(None);
         }
         Ok(match crate::terminal::read_event()? {

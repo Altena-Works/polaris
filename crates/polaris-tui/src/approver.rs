@@ -80,7 +80,7 @@ impl KeyReader for CrosstermKeyReader {
 /// Reads and drops every event already waiting. It reads through `read_event`,
 /// so the on-screen selection still sees the events it drops.
 pub(crate) fn discard_waiting_events() -> std::io::Result<()> {
-    while ratatui::crossterm::event::poll(Duration::ZERO)? {
+    while crate::terminal::poll(Duration::ZERO)? {
         crate::terminal::read_event()?;
     }
     Ok(())

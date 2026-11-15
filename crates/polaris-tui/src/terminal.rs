@@ -395,6 +395,10 @@ pub(crate) fn filter_event(event: Event) -> io::Result<Event> {
     }
 }
 pub(crate) fn read_event() -> io::Result<Event> {
+    #[cfg(windows)]
+    if let Some(event) = HELD.with(|held| held.borrow_mut().take()) {
+        return Ok(event);
+    }
     // Drain selection/motion packets already queued by the terminal. Callback
     // and worker waits poll at finite intervals; one packet per interval would
     // leave mouse-up (and its copy) behind a long motion backlog.
@@ -409,10 +413,110 @@ pub(crate) fn read_event() -> io::Result<Event> {
                 })
         );
         if !transient || !event::poll(Duration::ZERO)? {
+            #[cfg(windows)]
+            return paste_burst(event);
+            #[cfg(not(windows))]
             return Ok(event);
         }
     }
     Ok(Event::FocusGained)
+}
+
+/// `event::poll` that also reports the event `read_event` holds back after a
+/// Windows paste burst. Callers that poll before `read_event` use this, so a
+/// discard before an approval prompt also drops the held event.
+pub(crate) fn poll(timeout: Duration) -> io::Result<bool> {
+    #[cfg(windows)]
+    if HELD.with(|held| held.borrow().is_some()) {
+        return Ok(true);
+    }
+    event::poll(timeout)
+}
+
+#[cfg(windows)]
+thread_local! { static HELD: RefCell<Option<Event>> = const { RefCell::new(None) }; }
+
+/// D4: crossterm reads Windows console input records and never emits
+/// `Event::Paste`, so pasted text arrives as key presses. Presses already
+/// waiting become one paste, so its Enter does not submit and the secret
+/// prompt sees a paste; the first event that is not text is held.
+#[cfg(windows)]
+fn paste_burst(first: Event) -> io::Result<Event> {
+    let (event, held) = coalesce(first, || {
+        if event::poll(Duration::ZERO)? {
+            filter_event(event::read()?).map(Some)
+        } else {
+            Ok(None)
+        }
+    })?;
+    HELD.with(|slot| *slot.borrow_mut() = held);
+    Ok(event)
+}
+
+/// `next` yields only events that are already waiting.
+#[cfg(windows)]
+fn coalesce(
+    first: Event,
+    mut next: impl FnMut() -> io::Result<Option<Event>>,
+) -> io::Result<(Event, Option<Event>)> {
+    use zeroize::Zeroizing;
+    let Some(c) = pasted_char(&first) else {
+        return Ok((first, None));
+    };
+    // Grown by hand so a pasted secret leaves no unzeroed copy behind.
+    let mut text = Zeroizing::new(String::with_capacity(64));
+    let mut count = 0usize;
+    let mut push = |text: &mut Zeroizing<String>, c: char| {
+        if text.len() + c.len_utf8() > text.capacity() {
+            let mut grown = Zeroizing::new(String::with_capacity(text.capacity() * 2));
+            grown.push_str(text);
+            *text = grown;
+        }
+        text.push(c);
+        count += 1;
+    };
+    push(&mut text, c);
+    let mut held = None;
+    while let Some(event) = next()? {
+        match (pasted_char(&event), &event) {
+            (Some(c), _) => push(&mut text, c),
+            (None, Event::Key(key)) if key.kind == event::KeyEventKind::Release => {}
+            _ => {
+                held = Some(event);
+                break;
+            }
+        }
+    }
+    let event = if count > 1 {
+        Event::Paste(std::mem::take(&mut *text))
+    } else {
+        first
+    };
+    Ok((event, held))
+}
+
+/// Text keys only: Shift and AltGr (Ctrl+Alt) still type text; Ctrl or Alt
+/// alone is a shortcut and ends the burst.
+#[cfg(windows)]
+fn pasted_char(event: &Event) -> Option<char> {
+    use event::{KeyCode, KeyEventKind, KeyModifiers};
+    let Event::Key(key) = event else {
+        return None;
+    };
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    let rest = key.modifiers - KeyModifiers::SHIFT;
+    match key.code {
+        KeyCode::Char(c)
+            if rest.is_empty() || rest == KeyModifiers::CONTROL | KeyModifiers::ALT =>
+        {
+            Some(c)
+        }
+        KeyCode::Enter if rest.is_empty() => Some('\n'),
+        KeyCode::Tab if rest.is_empty() => Some('\t'),
+        _ => None,
+    }
 }
 pub(crate) fn restore() {
     let active = CURRENT.with(|slot| slot.borrow_mut().take());

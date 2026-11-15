@@ -517,3 +517,112 @@ fn production_runtime_factories_and_sync_async_readers_use_the_common_path() {
     }
     assert!(include_str!("../lib.rs").contains("event.and_then(crate::terminal::filter_event)"));
 }
+
+#[cfg(windows)]
+mod windows_paste {
+    use super::*;
+    use event::KeyEventKind;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> Event {
+        let mut key = KeyEvent::new(code, modifiers);
+        key.kind = kind;
+        Event::Key(key)
+    }
+    fn press(c: char) -> Event {
+        key(KeyCode::Char(c), KeyModifiers::NONE, KeyEventKind::Press)
+    }
+    fn release(c: char) -> Event {
+        key(KeyCode::Char(c), KeyModifiers::NONE, KeyEventKind::Release)
+    }
+    fn run(first: Event, queued: Vec<Event>) -> (Event, Option<Event>, usize) {
+        let mut queued = queued.into_iter();
+        let mut reads = 0;
+        let (event, held) = coalesce(first, || {
+            reads += 1;
+            Ok(queued.next())
+        })
+        .unwrap();
+        (event, held, reads)
+    }
+
+    #[test]
+    fn windows_waiting_text_keys_become_one_paste_with_its_newlines() {
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Press);
+        let shifted = key(KeyCode::Char('B'), KeyModifiers::SHIFT, KeyEventKind::Press);
+        let altgr = key(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            KeyEventKind::Press,
+        );
+        let (event, held, _) = run(
+            press('a'),
+            vec![
+                release('a'),
+                shifted,
+                enter.clone(),
+                altgr,
+                press('日'),
+                enter,
+            ],
+        );
+        assert_eq!(event, Event::Paste("aB\n@日\n".into()));
+        assert_eq!(held, None);
+    }
+
+    #[test]
+    fn windows_a_lone_key_stays_a_key_and_shortcuts_are_not_read_ahead() {
+        let (event, held, _) = run(press('y'), vec![release('y')]);
+        assert_eq!((event, held), (press('y'), None));
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Press);
+        assert_eq!(run(enter.clone(), vec![]).0, enter);
+        let ctrl_c = key(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+        );
+        let (event, held, reads) = run(ctrl_c.clone(), vec![press('x')]);
+        assert_eq!((event, held, reads), (ctrl_c, None, 0));
+    }
+
+    #[test]
+    fn windows_the_first_non_text_event_ends_the_burst_and_is_held() {
+        let esc = key(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Press);
+        let ctrl_v = key(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+        );
+        let alt_x = key(KeyCode::Char('x'), KeyModifiers::ALT, KeyEventKind::Press);
+        for stop in [esc, ctrl_v, alt_x, mouse(MouseEventKind::Moved, 1, 1)] {
+            let (event, held, reads) = run(press('a'), vec![press('b'), stop.clone(), press('c')]);
+            assert_eq!(event, Event::Paste("ab".into()));
+            assert_eq!(held, Some(stop));
+            assert_eq!(reads, 2, "nothing is read past the held event");
+        }
+    }
+
+    #[test]
+    fn windows_a_long_paste_keeps_every_character() {
+        let text: String = (0..5000).map(|i| ['x', 'é', '日', '\n'][i % 4]).collect();
+        let mut keys: Vec<Event> = text
+            .chars()
+            .map(|c| match c {
+                '\n' => key(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Press),
+                c => press(c),
+            })
+            .collect();
+        let first = keys.remove(0);
+        assert_eq!(run(first, keys).0, Event::Paste(text));
+    }
+
+    /// A held event comes back before any console read, and `poll` reports
+    /// it, so a discard before an approval prompt drops it too.
+    #[test]
+    fn windows_the_held_event_is_polled_and_read_first() {
+        let esc = key(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Press);
+        HELD.with(|held| *held.borrow_mut() = Some(esc.clone()));
+        assert!(poll(Duration::ZERO).unwrap());
+        assert_eq!(read_event().unwrap(), esc);
+        assert!(HELD.with(|held| held.borrow().is_none()));
+    }
+}
