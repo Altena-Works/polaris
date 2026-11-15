@@ -1848,6 +1848,7 @@ dependencies = [
 name = "polaris-tools"
 version = "0.3.0-rc"
 dependencies = [
+ "base64 0.22.1",
  "jsonschema",
  "libc",
  "polaris-auth",

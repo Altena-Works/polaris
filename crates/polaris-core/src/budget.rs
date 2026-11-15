@@ -382,6 +382,11 @@ mod tests {
         // 676 since 2026-10-28: file-reader now maps a folder or several
         // files, so the read description points at it for those too
         // (+7). Worst case: 676 + 100 + 200 = 976, under the 990 limit.
+        // Windows: the bash schema describes PowerShell 5.1 instead of
+        // /bin/sh (spec 4-5, R7), +8. The macOS value is unchanged.
+        #[cfg(windows)]
+        const PINNED: usize = 684;
+        #[cfg(not(windows))]
         const PINNED: usize = 676;
         let n = crate::prompt::assemble_always_on("", "", &[]).tokens();
         assert_eq!(
@@ -418,6 +423,10 @@ mod tests {
         // Removing the legacy Next.js setting recipe saves seven tokens.
         // 1,092 since 2026-10-27: the same sentence, 14 tokens.
         // 1,099 since 2026-10-28: the read description (+7, see above).
+        // Windows: the PowerShell bash schema (+8, R7).
+        #[cfg(windows)]
+        const PINNED: usize = 1107;
+        #[cfg(not(windows))]
         const PINNED: usize = 1099;
         let mut tools = polaris_tools::all_specs();
         tools.push(polaris_tools::mcp_setup_spec());
@@ -801,8 +810,13 @@ mod phase_tools {
                 .collect();
             super::always_on_tokens(baseline.system(), &subset)
         };
-        assert_eq!(all, 676);
-        assert_eq!(kept(&["read", "bash", "skill"]), 403, "review");
+        // Windows: the PowerShell bash schema (+8, R7).
+        assert_eq!(all, if cfg!(windows) { 684 } else { 676 });
+        assert_eq!(
+            kept(&["read", "bash", "skill"]),
+            if cfg!(windows) { 411 } else { 403 },
+            "review"
+        );
         assert_eq!(kept(&["read", "skill"]), 337, "brainstorm");
 
         // Only an authorized Implement phase may expose mutation tools. The

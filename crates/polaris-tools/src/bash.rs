@@ -4,6 +4,7 @@
 //! code, what it will touch cannot be determined ahead of time. Attempt it,
 //! and if it is refused, return the reason to the model.
 
+#[cfg(not(windows))]
 use std::path::Path;
 
 use polaris_sandbox::{SandboxPolicy, run_confined};
@@ -15,12 +16,18 @@ use crate::ToolError;
 pub const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
 pub fn run(policy: &SandboxPolicy, command: &str) -> Result<String, ToolError> {
+    #[cfg(not(windows))]
     let outcome = run_confined(
         policy,
         Path::new("/bin/sh"),
         &["-c".to_string(), command.to_string()],
         None,
     )?;
+    #[cfg(windows)]
+    let outcome = {
+        let (program, args) = windows_shell::invocation(command)?;
+        run_confined(policy, &program, &args, None)?
+    };
 
     let combined = if outcome.stderr.trim().is_empty() {
         outcome.stdout
@@ -38,6 +45,56 @@ pub fn run(policy: &SandboxPolicy, command: &str) -> Result<String, ToolError> {
         policy: failure_policy(policy, &body),
         detail: body,
     })
+}
+
+/// Windows `bash` is Windows PowerShell 5.1 (spec 4-5): the System32 image,
+/// never a PATH lookup, with the script passed as UTF-16LE `-EncodedCommand`
+/// so no quoting layer can reinterpret it, and UTF-8 output forced first.
+#[cfg(windows)]
+pub(crate) mod windows_shell {
+    use crate::ToolError;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    const PREFIX: &str =
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8;";
+
+    pub(crate) fn powershell() -> Result<PathBuf, ToolError> {
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut buffer = vec![0u16; 260];
+        // SAFETY: the buffer length is passed.
+        let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+        if length == 0 || length as usize >= buffer.len() {
+            return Err(ToolError::Io(std::io::Error::other(
+                "Windows system directory unavailable",
+            )));
+        }
+        buffer.truncate(length as usize);
+        Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer))
+            .join(r"WindowsPowerShell\v1.0\powershell.exe"))
+    }
+
+    pub(crate) fn encoded(script: &str) -> String {
+        use base64::Engine;
+        let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    pub(crate) fn invocation(command: &str) -> Result<(PathBuf, Vec<String>), ToolError> {
+        let args = [
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain([encoded(&format!("{PREFIX}{command}"))])
+        .collect();
+        Ok((powershell()?, args))
+    }
 }
 
 /// How much of the policy a failed command's message repeats. The writable
@@ -333,5 +390,58 @@ mod near_miss_tests {
     fn only_a_plain_program_name_is_looked_up() {
         assert_eq!(near_miss("/bin/sh: ../../etc/x: command not found"), "");
         assert_eq!(near_miss("/bin/sh: py thon: command not found"), "");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_shell_tests {
+    use super::windows_shell::{encoded, invocation, powershell};
+
+    #[test]
+    fn encoded_command_is_utf16le_base64_without_bom() {
+        assert_eq!(encoded("a"), "YQA=");
+        assert_eq!(encoded("ab"), "YQBiAA==");
+        assert_eq!(encoded("abc"), "YQBiAGMA");
+        assert_eq!(encoded(""), "");
+        // Non-ASCII stays exact (no lossy code page in between).
+        assert_eq!(encoded("日"), "5WU=");
+    }
+
+    #[test]
+    fn powershell_comes_from_the_system_directory_not_path() {
+        let program = powershell().unwrap();
+        assert!(program.is_absolute(), "{program:?}");
+        assert!(
+            program
+                .to_string_lossy()
+                .to_lowercase()
+                .ends_with(r"\system32\windowspowershell\v1.0\powershell.exe"),
+            "{program:?}"
+        );
+        assert!(program.exists(), "{program:?}");
+    }
+
+    #[test]
+    fn invocation_passes_one_encoded_script_after_fixed_flags() {
+        let (program, args) = invocation("Get-ChildItem | Out-String").unwrap();
+        assert_eq!(program, powershell().unwrap());
+        assert_eq!(
+            &args[..6],
+            [
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand"
+            ]
+        );
+        assert_eq!(args.len(), 7);
+        assert_eq!(
+            args[6],
+            encoded(
+                "[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8;Get-ChildItem | Out-String"
+            )
+        );
     }
 }

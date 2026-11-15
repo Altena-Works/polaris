@@ -345,6 +345,24 @@ fn edit_spec() -> ToolSpec {
     }
 }
 
+// The tool keeps the name `bash` on Windows so records and approvals stay one
+// table; only the model-facing text says PowerShell (spec 4-5).
+#[cfg(windows)]
+fn bash_spec() -> ToolSpec {
+    ToolSpec {
+        name: "bash".into(),
+        description: "Run a Windows PowerShell 5.1 command. Use Get-ChildItem and Select-String for find and grep. Writes outside the sandbox are denied.".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string", "description": "The PowerShell script to run." }
+            },
+            "required": ["command"]
+        }),
+    }
+}
+
+#[cfg(not(windows))]
 fn bash_spec() -> ToolSpec {
     ToolSpec {
         name: "bash".into(),
