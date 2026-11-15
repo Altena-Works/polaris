@@ -10780,7 +10780,7 @@ fn apply_slash_action(
                             text.push('\n');
                         }
                         text.push_str("?? ");
-                        text.push_str(&String::from_utf8_lossy(path).escape_debug().to_string());
+                        text.push_str(&render::escaped(&String::from_utf8_lossy(path)));
                         text.push('\n');
                     }
                     Ok(if text.is_empty() {

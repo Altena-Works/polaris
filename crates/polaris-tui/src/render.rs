@@ -97,6 +97,29 @@ pub(crate) fn sanitize(s: &str) -> String {
         .collect()
 }
 
+/// One-line display of untrusted text (paths, previews, approval targets):
+/// newlines and other escapes are shown as escapes so the text cannot forge
+/// a line. On Windows a backslash is the path separator and stays literal;
+/// everywhere else this is exactly `escape_debug`.
+pub(crate) fn escaped(s: &str) -> String {
+    #[cfg(windows)]
+    {
+        s.chars()
+            .map(|c| {
+                if c == '\\' {
+                    c.to_string()
+                } else {
+                    c.escape_debug().to_string()
+                }
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        s.escape_debug().to_string()
+    }
+}
+
 fn label(role: Role) -> &'static str {
     match role {
         Role::User => "you",
@@ -1535,7 +1558,7 @@ pub fn render_resume_picker(
     let mut idx = 0usize;
     for group in groups {
         rows.push(Line::from(Span::styled(
-            sanitize(&group.cwd).escape_debug().to_string(),
+            escaped(&sanitize(&group.cwd)),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -1551,7 +1574,7 @@ pub fn render_resume_picker(
             let text = format!(
                 "{marker}{when}  {} message(s)  {}",
                 s.message_count,
-                sanitize(&s.preview).escape_debug()
+                escaped(&sanitize(&s.preview))
             );
             let style = if is_selected {
                 Style::default().add_modifier(Modifier::BOLD)
@@ -1575,7 +1598,7 @@ pub fn render_resume_picker(
             Style::default().add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::from(Span::styled(
-            sanitize(selected_group).escape_debug().to_string(),
+            escaped(&sanitize(selected_group)),
             dim,
         )));
     }
@@ -1810,9 +1833,9 @@ pub fn render_management_confirmation(
     detail: &str,
 ) -> bool {
     use unicode_width::UnicodeWidthStr;
-    let operation = sanitize(operation).escape_debug().to_string();
-    let target = sanitize(target).escape_debug().to_string();
-    let detail = sanitize(detail).escape_debug().to_string();
+    let operation = escaped(&sanitize(operation));
+    let target = escaped(&sanitize(target));
+    let detail = escaped(&sanitize(detail));
     let columns = frame.area().width.saturating_sub(4) as usize;
     let required = [&operation, &target, &detail]
         .iter()
@@ -2182,7 +2205,7 @@ pub fn render_local_model_picker(
             lines.push(Line::from(vec![
                 Span::raw(marker),
                 Span::styled(
-                    format!("{}. {}{suffix}", i + 1, sanitize(model).escape_debug()),
+                    format!("{}. {}{suffix}", i + 1, escaped(&sanitize(model))),
                     style,
                 ),
             ]));
@@ -2278,7 +2301,7 @@ pub fn render_permissions_picker(
         return;
     }
     let compact = area.width < 80 || area.height < 14;
-    let sandbox_display = sanitize(&sandbox.describe()).escape_debug().to_string();
+    let sandbox_display = escaped(&sanitize(&sandbox.describe()));
     let mut lines: Vec<Line> = if compact {
         vec![
             Line::from(format!(

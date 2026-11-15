@@ -1543,6 +1543,8 @@ fn the_permissions_picker_keeps_startup_limits_visible_in_short_terminals() {
     assert!(content.contains("8 rows; esc to cancel"));
 }
 
+// NTFS names cannot contain a newline; `escaped` covers the escaping itself.
+#[cfg(unix)]
 #[test]
 fn the_permissions_picker_escapes_newlines_in_write_roots() {
     let temp = tempfile::tempdir().expect("temp");
@@ -2556,4 +2558,24 @@ fn transcript_viewer_includes_tool_messages_and_sanitizes_control_bytes() {
     assert!(text.contains("→ read({\"path\":\"src/main.rs\"})"));
     assert!(text.contains("tool\nfile contents"));
     assert!(!text.contains('\u{1b}'));
+}
+
+#[test]
+fn escaped_display_never_forges_a_line() {
+    assert_eq!(escaped("a\nb\tc"), "a\\nb\\tc");
+    assert_eq!(escaped("plain"), "plain");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_escaped_display_keeps_path_separators() {
+    assert_eq!(escaped(r"C:\work\src\main.rs"), r"C:\work\src\main.rs");
+    assert_eq!(escaped("C:\\x\nfake: approve"), "C:\\x\\nfake: approve");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn escaped_display_is_escape_debug_outside_windows() {
+    let sample = "a\\b'\"\n";
+    assert_eq!(escaped(sample), sample.escape_debug().to_string());
 }

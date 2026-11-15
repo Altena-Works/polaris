@@ -56,7 +56,7 @@ pub(super) fn status_row(label: &str, value: &str) -> ratatui::text::Line<'stati
     };
     Line::from(vec![
         Span::styled(prefix, Style::default().add_modifier(Modifier::DIM)),
-        Span::raw(render::sanitize(value).escape_debug().to_string()),
+        Span::raw(render::escaped(&render::sanitize(value))),
     ])
 }
 

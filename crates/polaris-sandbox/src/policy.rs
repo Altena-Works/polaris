@@ -440,6 +440,22 @@ fn validate_isolated_readable_files(
     Ok(())
 }
 
+/// Roots stay in the verbatim form `canonicalize` returns; their display
+/// drops the `\\?\` prefix (spec 4-1). Only the text shown changes.
+fn display_root(path: &Path) -> String {
+    let text = path.display().to_string();
+    #[cfg(windows)]
+    {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return rest.to_owned();
+        }
+    }
+    text
+}
+
 impl SandboxPolicy {
     /// Roots are always normalized before being held. If a symlink appears
     /// partway through the path, the enforcement side judges the given path
@@ -830,7 +846,7 @@ impl SandboxPolicy {
         let roots: Vec<String> = self
             .writable_roots
             .iter()
-            .map(|p| p.display().to_string())
+            .map(|p| display_root(p))
             .collect();
         format!("{} (writable: {})", self.mode.as_str(), roots.join(", "))
     }
@@ -1616,7 +1632,7 @@ mod tests {
         assert!(s.contains("workspace-write"), "policy name is missing: {s}");
         for root in policy.writable_roots() {
             assert!(
-                s.contains(&root.display().to_string()),
+                s.contains(&display_root(root)),
                 "root {} is missing from the description: {s}",
                 root.display()
             );
@@ -1725,5 +1741,23 @@ mod tests {
             !policy.contains(&work_evil),
             "work-evil should not be contained (string prefix confusion)"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_describe_shows_roots_without_the_verbatim_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let policy =
+            SandboxPolicy::new(SandboxMode::WorkspaceWrite, &[root.path().to_path_buf()]).unwrap();
+        let text = policy.describe();
+        assert!(!text.contains(r"\\?\"), "{text}");
+        let canonical = root.path().canonicalize().unwrap().display().to_string();
+        let shown = canonical.trim_start_matches(r"\\?\");
+        assert!(text.ends_with(&format!("{shown})")), "{text}");
+        assert_eq!(
+            display_root(Path::new(r"\\?\UNC\server\share\x")),
+            r"\\server\share\x"
+        );
+        assert_eq!(display_root(Path::new(r"\\?\C:\work")), r"C:\work");
     }
 }
