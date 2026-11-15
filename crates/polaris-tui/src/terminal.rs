@@ -397,7 +397,7 @@ pub(crate) fn filter_event(event: Event) -> io::Result<Event> {
 pub(crate) fn read_event() -> io::Result<Event> {
     #[cfg(windows)]
     if let Some(event) = HELD.with(|held| held.borrow_mut().take()) {
-        return Ok(event);
+        return filter_event(event);
     }
     // Drain selection/motion packets already queued by the terminal. Callback
     // and worker waits poll at finite intervals; one packet per interval would
@@ -433,6 +433,25 @@ pub(crate) fn poll(timeout: Duration) -> io::Result<bool> {
     event::poll(timeout)
 }
 
+/// The turn loop's reader: the next stream event, or on Windows the held
+/// event first and a key burst as one paste, like `read_event`. The caller
+/// still applies `filter_event`. Nothing is awaited after an event arrives,
+/// so dropping this future in a `select!` loses no input.
+pub(crate) async fn next_event(stream: &mut event::EventStream) -> Option<io::Result<Event>> {
+    #[cfg(windows)]
+    if let Some(event) = HELD.with(|held| held.borrow_mut().take()) {
+        return Some(Ok(event));
+    }
+    let event = futures_util::StreamExt::next(stream).await;
+    #[cfg(windows)]
+    if let Some(Ok(first)) = event {
+        return Some(paste_burst(first));
+    }
+    event
+}
+
+// Raw (unfiltered) event held back after a Windows paste burst; whoever
+// delivers it applies `filter_event` once.
 #[cfg(windows)]
 thread_local! { static HELD: RefCell<Option<Event>> = const { RefCell::new(None) }; }
 
@@ -440,11 +459,17 @@ thread_local! { static HELD: RefCell<Option<Event>> = const { RefCell::new(None)
 /// `Event::Paste`, so pasted text arrives as key presses. Presses already
 /// waiting become one paste, so its Enter does not submit and the secret
 /// prompt sees a paste; the first event that is not text is held.
+///
+/// The keys after the first are read raw: the selection treats a key and a
+/// paste alike (clear, pass), so filtering the result once is the same. From
+/// the turn loop this direct zero-timeout read is safe: the stream's waker
+/// thread releases the reader lock before it wakes, and while it waits the
+/// poll just reports nothing.
 #[cfg(windows)]
 fn paste_burst(first: Event) -> io::Result<Event> {
     let (event, held) = coalesce(first, || {
         if event::poll(Duration::ZERO)? {
-            filter_event(event::read()?).map(Some)
+            event::read().map(Some)
         } else {
             Ok(None)
         }

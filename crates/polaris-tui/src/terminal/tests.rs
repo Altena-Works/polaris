@@ -625,4 +625,20 @@ mod windows_paste {
         assert_eq!(read_event().unwrap(), esc);
         assert!(HELD.with(|held| held.borrow().is_none()));
     }
+
+    /// The turn loop's reader also delivers a held event first, without
+    /// waiting on the console stream.
+    #[test]
+    fn windows_the_turn_loop_reader_delivers_the_held_event_first() {
+        use futures_util::FutureExt;
+        let esc = key(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Press);
+        HELD.with(|held| *held.borrow_mut() = Some(esc.clone()));
+        let mut stream = event::EventStream::new();
+        let delivered = next_event(&mut stream).now_or_never();
+        assert!(
+            matches!(&delivered, Some(Some(Ok(event))) if *event == esc),
+            "{delivered:?}"
+        );
+        assert!(HELD.with(|held| held.borrow().is_none()));
+    }
 }

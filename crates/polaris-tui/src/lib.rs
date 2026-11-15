@@ -79,7 +79,6 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
 use polaris_core::agent::{self, ToolContext};
 use polaris_core::approval::{ApprovalPolicy, Gate};
 use polaris_core::audit::AuditLog;
@@ -6754,7 +6753,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                         }
                         rendered_footer_height = render::footer_height(suggestions.len(), conversation_view.footer.subagents.is_shown());
                     }
-                    maybe_event = event_stream.next() => {
+                    maybe_event = crate::terminal::next_event(&mut event_stream) => {
                         let maybe_event = maybe_event.map(|event| event.and_then(crate::terminal::filter_event));
                         use ratatui::crossterm::event::{
                             Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton,
