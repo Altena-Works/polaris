@@ -2123,6 +2123,7 @@ impl HeadlessRewind {
 /// `directory:` row doesn't use this). Returns the path unabbreviated —
 /// never an error — when `HOME` isn't set or the path doesn't start
 /// under it; there's nothing meaningful to fail on here.
+#[cfg(not(windows))]
 fn abbreviate_home(path: &std::path::Path) -> String {
     let full = path.display().to_string();
     let Some(home) = std::env::var_os("HOME") else {
@@ -2135,6 +2136,33 @@ fn abbreviate_home(path: &std::path::Path) -> String {
     match full.strip_prefix(home.as_ref()) {
         Some("") => "~".to_string(),
         Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => full,
+    }
+}
+
+/// Windows (spec 4-6): the home is the OS profile folder (spec 4-1), the
+/// separator is `\`, the comparison ignores ASCII case as NTFS does, and the
+/// `\\?\` form is never shown.
+#[cfg(windows)]
+fn abbreviate_home(path: &std::path::Path) -> String {
+    fn plain(path: &std::path::Path) -> String {
+        let text = path.display().to_string();
+        match text.strip_prefix(r"\\?\UNC\") {
+            Some(rest) => format!(r"\\{rest}"),
+            None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
+        }
+    }
+    let full = plain(path);
+    let Some(home) = file_input::home_directory().map(|home| plain(&home)) else {
+        return full;
+    };
+    let home = home.trim_end_matches('\\');
+    let under = !home.is_empty()
+        && full.is_char_boundary(home.len())
+        && full[..home.len()].eq_ignore_ascii_case(home);
+    match under.then(|| &full[home.len()..]) {
+        Some("") => "~".to_string(),
+        Some(rest) if rest.starts_with('\\') => format!("~{rest}"),
         _ => full,
     }
 }

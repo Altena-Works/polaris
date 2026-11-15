@@ -4537,6 +4537,39 @@ fn call(
 // serialized.
 static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Windows: the profile folder from the OS, `\` separators, ASCII case
+/// ignored, the verbatim form dropped, and a sibling folder that only shares
+/// the prefix left alone.
+#[cfg(windows)]
+#[test]
+fn windows_abbreviate_home_uses_the_profile_folder_and_backslashes() {
+    let home = crate::file_input::home_directory().unwrap();
+    let text = home.to_str().unwrap();
+    let plain = text.strip_prefix(r"\\?\").unwrap_or(text).to_owned();
+    let verbatim = format!(r"\\?\{plain}");
+    let projects = format!(r"{plain}\projects\polaris");
+    assert_eq!(abbreviate_home(std::path::Path::new(&plain)), "~");
+    assert_eq!(
+        abbreviate_home(std::path::Path::new(&projects)),
+        r"~\projects\polaris"
+    );
+    assert_eq!(
+        abbreviate_home(std::path::Path::new(&format!(r"{verbatim}\projects"))),
+        r"~\projects"
+    );
+    assert_eq!(
+        abbreviate_home(std::path::Path::new(&projects.to_ascii_lowercase())),
+        r"~\projects\polaris"
+    );
+    let sibling = format!(r"{plain}-other\projects");
+    assert_eq!(abbreviate_home(std::path::Path::new(&sibling)), sibling);
+    assert_eq!(
+        abbreviate_home(std::path::Path::new(r"\\?\UNC\server\share\x")),
+        r"\\server\share\x"
+    );
+}
+
+#[cfg(not(windows))]
 #[test]
 fn abbreviate_home_collapses_a_path_under_home_to_a_tilde() {
     let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4555,6 +4588,7 @@ fn abbreviate_home_collapses_a_path_under_home_to_a_tilde() {
     assert_eq!(short, "~/File/projects/polaris");
 }
 
+#[cfg(not(windows))]
 #[test]
 fn abbreviate_home_leaves_a_path_outside_home_unchanged() {
     let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
