@@ -493,6 +493,67 @@ fn cleanup(m: &TestManifest, profiles: &mut ProfileLedger) {
         &json!({"owned_profiles_removed":bindings.len(),"all_grants_revoked":true,"all_runtime_refs_closed":true,"aces_restored":true,"controls_after_revoke":controls}),
     );
 }
+/// N6, one-shot recovery of the 11/14 d3 fixture (amendment decision 2). The
+/// grant journal is pinned by SHA-256 and the run's project grant, which
+/// landed as A' while still Prepared, is revoked through the product path
+/// without publishing Applied. The now-unreferenced W profile is deleted. The
+/// R profile's Deleting record is left exactly as found (separate decision).
+fn recover_d3(m: &TestManifest, profiles: &mut ProfileLedger) {
+    use sha2::{Digest, Sha256};
+    let state = m.fixture_root.join("state");
+    let pinned = std::env::var("POLARIS_WINDOWS_D3_JOURNAL_SHA256")
+        .expect("pinned d3 journal hash required");
+    let journal_bytes = fs::read(state.join("windows-grants.json")).unwrap();
+    let journal_sha256: String = Sha256::digest(&journal_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        journal_sha256, pinned,
+        "d3 journal differs from the pinned bytes"
+    );
+    let ledger_before = fs::read(state.join("windows-profiles.json")).unwrap();
+    let root = WindowsPinnedDirectory::open_existing(&m.root_a).unwrap();
+    let image = WindowsPinnedDirectory::open_existing(&leaf(m)).unwrap();
+    let root_before = fixture_descriptor(&root);
+    let image_before = fixture_descriptor(&image);
+    let mut grants = journal(m);
+    let pending: Vec<_> = grants
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|view| view.state != GrantState::Revoked)
+        .collect();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].state, GrantState::Prepared);
+    let id = pending[0].id.clone();
+    let binding = grants.binding_for(&id).unwrap();
+    let profile = profiles
+        .ensure(&m.root_a, ProfileMode::WorkspaceWrite)
+        .unwrap();
+    assert!(profile.binding().unwrap() == binding);
+    grants.revoke(&id, &profile).unwrap();
+    assert!(
+        grants
+            .list()
+            .unwrap()
+            .iter()
+            .all(|view| view.state == GrantState::Revoked)
+    );
+    assert_eq!(fixture_runtime_refs(&grants).1, 0);
+    let baseline: Value =
+        serde_json::from_slice(&fs::read(m.fixture_root.join("helper-baseline.json")).unwrap())
+            .unwrap();
+    assert!(fixture_restored(&grants, &root, &baseline["root"]));
+    assert!(fixture_restored(&grants, &image, &baseline["image"]));
+    drop(profile);
+    profiles.delete_unreferenced(&binding, &grants).unwrap();
+    save(
+        m,
+        "d3-recovery.json",
+        &json!({"journal_sha256_before":journal_sha256,"profile_ledger_sha256_before":Sha256::digest(&ledger_before).iter().map(|b| format!("{b:02x}")).collect::<String>(),"grant_id":id,"recorded_state":"prepared","revoked_without_applied":true,"root_control_before":root_before["control"],"root_control_after":fixture_descriptor(&root)["control"],"image_control":image_before["control"],"aces_restored":true,"w_profile_deleted":true,"r_profile_untouched":true}),
+    );
+}
 #[test]
 #[ignore = "Explicit frozen U5 helper runner outside Codex; creates at most two of four scoped test profiles"]
 fn windows_helper_native_phase() {
@@ -505,7 +566,8 @@ fn windows_helper_native_phase() {
             "cancel",
             "host-abort",
             "recover-host",
-            "cleanup"
+            "cleanup",
+            "recover-d3"
         ]
         .contains(&phase.as_str())
     );
@@ -526,6 +588,7 @@ fn windows_helper_native_phase() {
         "host-abort" => stop(&m, &mut profiles, true),
         "recover-host" => recover(&m),
         "cleanup" => cleanup(&m, &mut profiles),
+        "recover-d3" => recover_d3(&m, &mut profiles),
         _ => unreachable!(),
     }
     println!("HELPER_PHASE_OK={phase}");
