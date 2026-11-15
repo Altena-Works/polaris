@@ -106,6 +106,8 @@ fn read_impl(
     {
         return Err(ToolError::PathDenied(path.display().to_string()));
     }
+    #[cfg(windows)]
+    windows_admission::spelling(path)?;
 
     // `read_to_string` loads everything into memory without checking size
     // or type. If pointed at a device file (`/dev/zero`, etc.) or a FIFO,
@@ -127,6 +129,12 @@ fn read_impl(
         });
     }
 
+    #[cfg(windows)]
+    let body = {
+        let _ = bounded;
+        windows_admission::read_opened(path, MAX_READ_BYTES)?
+    };
+    #[cfg(not(windows))]
     let body = if bounded {
         crate::isolated_read::bounded_text(path, MAX_READ_BYTES)?
     } else {
@@ -202,6 +210,95 @@ fn read_impl(
         ));
     }
     Ok(out)
+}
+
+/// Windows read admission (spec 4-5): the path as spelled, and the file the
+/// opened handle actually reaches, must both pass. The body is read from that
+/// same handle, never by reopening the path.
+#[cfg(windows)]
+mod windows_admission {
+    use super::*;
+    use std::io::Read;
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use std::path::{Component, PathBuf, Prefix};
+
+    /// Refuse alias spellings before anything is opened: device, UNC and
+    /// `\\?\` / `\\.\` prefixes, and any component Windows would rewrite
+    /// (alternate data streams, trailing dots or spaces, device names,
+    /// wildcard or control characters).
+    pub(super) fn spelling(path: &Path) -> Result<(), ToolError> {
+        let denied = || ToolError::PathDenied(path.display().to_string());
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) if !matches!(prefix.kind(), Prefix::Disk(_)) => {
+                    return Err(denied());
+                }
+                Component::Normal(name) => {
+                    polaris_auth::protection::validate_windows_component(name)
+                        .map_err(|_| denied())?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Open once, re-judge the normalized final name (this also resolves
+    /// links, junctions and 8.3 short names), then read from the handle.
+    pub(super) fn read_opened(path: &Path, cap: u64) -> Result<String, ToolError> {
+        let file = std::fs::File::open(path).map_err(missing_path_error)?;
+        if path_policy::is_denied(&final_path(&file)?) {
+            return Err(ToolError::PathDenied(path.display().to_string()));
+        }
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(ToolError::NotAFile(path.display().to_string()));
+        }
+        let mut bytes = Vec::new();
+        file.take(cap + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > cap {
+            return Err(ToolError::TooLarge {
+                path: path.display().to_string(),
+                limit: cap,
+                actual: bytes.len() as u64,
+            });
+        }
+        String::from_utf8(bytes).map_err(|_| {
+            ToolError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            ))
+        })
+    }
+
+    fn final_path(file: &std::fs::File) -> std::io::Result<PathBuf> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+        };
+        let mut buffer = vec![0u16; 1024];
+        loop {
+            // SAFETY: the buffer length is passed and the handle is open.
+            let length = unsafe {
+                GetFinalPathNameByHandleW(
+                    file.as_raw_handle(),
+                    buffer.as_mut_ptr(),
+                    buffer.len() as u32,
+                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+                )
+            } as usize;
+            if length == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if length < buffer.len() {
+                buffer.truncate(length);
+                return Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer)));
+            }
+            if length > 32_768 {
+                return Err(std::io::Error::other("final path exceeds bound"));
+            }
+            buffer.resize(length + 1, 0);
+        }
+    }
 }
 
 fn missing_path_error(error: std::io::Error) -> ToolError {
@@ -853,5 +950,49 @@ mod tests {
         let f = fixture(&["a", "b", "c"]);
         let out = read(f.path(), 3, 100).expect("should be readable");
         assert_eq!(out, "(0 lines: offset 3 is past the total 3 lines)");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_alias_spellings_are_denied_before_opening() {
+        let dir = tempfile::tempdir().expect("can't create temp directory");
+        let file = dir.path().join("plain.txt");
+        std::fs::write(&file, "visible\n").unwrap();
+        assert_eq!(read(&file, 0, 10).unwrap(), "1\tvisible\n");
+        let base = dir.path().display().to_string();
+        for spelled in [
+            format!(r"{base}\plain.txt."),
+            format!(r"{base}\plain.txt "),
+            format!(r"{base}\plain.txt:stream"),
+            format!(r"{base}\CON"),
+            format!(r"{base}\nul.txt"),
+            format!(r"\\?\{base}\plain.txt"),
+            r"\\localhost\c$\Windows\win.ini".to_string(),
+        ] {
+            let err = read(Path::new(&spelled), 0, 10).unwrap_err();
+            assert!(
+                matches!(err, ToolError::PathDenied(_)),
+                "{spelled}: {err:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_opened_handle_is_rejudged_by_its_final_name() {
+        let dir = tempfile::tempdir().expect("can't create temp directory");
+        let secret = dir.path().join(".aws").join("config");
+        std::fs::create_dir(secret.parent().unwrap()).unwrap();
+        std::fs::write(&secret, "[default]\n").unwrap();
+        // Called directly, past the spelling checks: only the final name
+        // of the opened handle can deny this.
+        let err = super::windows_admission::read_opened(&secret, MAX_READ_BYTES).unwrap_err();
+        assert!(matches!(err, ToolError::PathDenied(_)), "{err:?}");
+        let plain = dir.path().join("plain.txt");
+        std::fs::write(&plain, "ok\n").unwrap();
+        assert_eq!(
+            super::windows_admission::read_opened(&plain, MAX_READ_BYTES).unwrap(),
+            "ok\n"
+        );
     }
 }
