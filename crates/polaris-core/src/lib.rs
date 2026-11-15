@@ -56,8 +56,9 @@ pub mod preselect;
 pub mod preselection_corpus;
 pub mod project;
 pub mod project_analysis;
-/// Unix only: the call binds to an open directory FD and spawns a child.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// Unix binds the call to an open directory FD; Windows runs Git for Windows
+/// from its registered install in the open handle's directory, inside a job.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod project_git;
 pub mod project_mutation;
 pub mod prompt;

@@ -911,6 +911,10 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 
 - `tests.rs` — The corpus is data the comparison depends on, so its shape is checked
 
+## `crates/polaris-core/src/project_git`
+
+- `windows.rs` — Windows read-only git (spec 4-5): Git for Windows from its registered
+
 ## `crates/polaris-core/src/project_mutation`
 
 - `windows_tests.rs` — Windows project mutation lease identity, exclusion and storage refusal tests.

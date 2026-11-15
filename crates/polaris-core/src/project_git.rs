@@ -3,9 +3,17 @@
 //! Detection for the bundled `git_setting` command and the workspace view
 //! both read a project's git state. Neither may reuse the synchronization
 //! repository, which fixes an author and an initial branch of its own.
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::read_only_git;
 
 /// As much as one call may return. Detection reads short answers; the
 /// workspace view reads a diff, which is why this is not smaller.
@@ -39,6 +47,7 @@ impl std::error::Error for GitReadError {}
 /// bound to the directory that was checked, not to a path that could be
 /// swapped underneath it. The call stops at `deadline` or at
 /// `MAX_GIT_OUTPUT_BYTES`, killing the child either way.
+#[cfg(unix)]
 pub fn read_only_git(
     root: &File,
     args: &[&str],
