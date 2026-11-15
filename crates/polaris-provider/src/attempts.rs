@@ -437,7 +437,7 @@ impl AttemptLedger {
             temp.flush()?;
             temp.as_file().sync_all()?;
             temp.persist(&durable.path)?;
-            std::fs::File::open(parent)?.sync_all()?;
+            sync_directory(parent)?;
             Ok(())
         };
         write().map_err(|e| AttemptBudgetError::Persistence(e.to_string()))
@@ -749,6 +749,26 @@ fn usage_observation(usage: Option<Usage>) -> UsageObservation {
             cached_tokens: usage.cached_tokens,
         },
         None => UsageObservation::Missing,
+    }
+}
+
+/// Flush the directory entry written by the replacing rename. Windows cannot
+/// open a directory with `File::open` (ERROR_ACCESS_DENIED): the handle needs
+/// FILE_FLAG_BACKUP_SEMANTICS, and FlushFileBuffers needs write access.
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+            .sync_all()
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(path)?.sync_all()
     }
 }
 

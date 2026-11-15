@@ -1224,7 +1224,27 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(&temporary, path)?;
-    fs::File::open(parent)?.sync_all()
+    sync_directory(parent)
+}
+
+/// Flush the directory entry written by the rename. Windows cannot open a
+/// directory with `File::open` (ERROR_ACCESS_DENIED): the handle needs
+/// FILE_FLAG_BACKUP_SEMANTICS, and FlushFileBuffers needs write access.
+fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+            .sync_all()
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(path)?.sync_all()
+    }
 }
 
 #[cfg(test)]
