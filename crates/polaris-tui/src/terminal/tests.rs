@@ -424,7 +424,7 @@ fn shared_filter_routes_only_modified_complete_clicks_to_auth_and_finder() {
             &mut blank_gesture
         ));
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("target.txt"), "synthetic").unwrap();

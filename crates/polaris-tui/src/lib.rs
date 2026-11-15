@@ -16,7 +16,7 @@ mod conversation_view;
 #[cfg(unix)]
 mod draft;
 mod file_input;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod file_reveal;
 pub mod input;
 #[cfg(test)]
@@ -4103,13 +4103,13 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                     Ok(e) => e,
                     Err(_) => break 'outer ExitCode::FAILURE,
                 };
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 if !matches!(&candidate, ratatui::crossterm::event::Event::Mouse(_)) {
                     conversation_view.file_click.cancel();
                 }
                 if let ratatui::crossterm::event::Event::Mouse(mouse) = &candidate {
                     exit_confirmation.cancel();
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", windows))]
                     if let Some(notice) = reveal_history_file(
                         &mut conversation_view,
                         *mouse,
@@ -6732,7 +6732,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                             Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton,
                             MouseEventKind,
                         };
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", windows))]
                         if let Some(Ok(Event::Mouse(mouse))) = &maybe_event {
                             if let Some(notice) = reveal_history_file(
                                 &mut conversation_view,
@@ -10241,7 +10241,7 @@ fn export_messages(messages: &[polaris_provider::Message]) -> String {
 }
 
 /// Reveal only a file identified by a completed mouse click.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn reveal_history_file(
     view: &mut conversation_view::ConversationViewState,
     mouse: ratatui::crossterm::event::MouseEvent,
@@ -10252,7 +10252,7 @@ fn reveal_history_file(
         .file_click
         .mouse(mouse, &view.history, cwd, area, view.scroll_offset)?;
     Some(match file_reveal::reveal(&path) {
-        Ok(()) => Status::Notice("Requested file reveal in Finder".into()),
+        Ok(()) => Status::Notice(file_reveal::REVEALED.into()),
         Err(error) => Status::Error(error),
     })
 }

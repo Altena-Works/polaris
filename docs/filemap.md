@@ -1797,7 +1797,7 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `conversation_view.rs` — 会話のtranscript表示だけを所有する。
 - `draft.rs` — An unsent draft belongs to its conversation and never enters raw history.
 - `file_input.rs` — File links remain ordinary Markdown in admission, drafts, and history.
-- `file_reveal.rs` — Reveal an explicitly clicked local file in Finder. No file body is opened.
+- `file_reveal.rs` — Reveal an explicitly clicked local file in Finder or File Explorer.
 - `input.rs` — Pure keystroke-to-action mapping for the input box. Kept separate from
 - `input_preparation_tests.rs` — TUI initialization and cloned run ownership preserve request-only input preparation.
 - `instruction_commands.rs` — Durable next-run instructions in the existing TUI admission family.

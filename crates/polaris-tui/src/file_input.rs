@@ -96,7 +96,7 @@ fn file_block(value: &str) -> Option<String> {
 }
 
 /// `~/` (and on Windows also `~\`) at the start of a dropped path.
-fn home_tail(value: &str) -> Option<&str> {
+pub(crate) fn home_tail(value: &str) -> Option<&str> {
     #[cfg(windows)]
     if let Some(tail) = value.strip_prefix("~\\") {
         return Some(tail);
@@ -105,14 +105,14 @@ fn home_tail(value: &str) -> Option<&str> {
 }
 
 #[cfg(not(windows))]
-fn home_directory() -> Option<PathBuf> {
+pub(crate) fn home_directory() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
 /// Windows takes the profile folder from the OS, never HOME or USERPROFILE
 /// (spec 4-1).
 #[cfg(windows)]
-fn home_directory() -> Option<PathBuf> {
+pub(crate) fn home_directory() -> Option<PathBuf> {
     polaris_auth::protection::trusted_windows_user_home().ok()
 }
 

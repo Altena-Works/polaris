@@ -251,7 +251,7 @@ processが動く。
 - `crates/polaris-sandbox/src/confine.rs:1052`
 - `crates/polaris-sandbox/src/confine.rs:1088`
 - `crates/polaris-tui/src/clipboard.rs:184`
-- `crates/polaris-tui/src/file_reveal.rs:228`
+- `crates/polaris-tui/src/file_reveal.rs:236`
 
 ### gitの呼出し
 

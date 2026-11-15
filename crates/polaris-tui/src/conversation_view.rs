@@ -12,7 +12,7 @@ pub(super) struct ConversationViewState {
     printed_local_lines: usize,
     pub(super) scroll_offset: usize,
     pub(super) selection: Option<selection::Selection>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(super) file_click: crate::file_reveal::FileClick,
     activity_rows: AgentActivityRows,
     /// The footer's workflow stage and subagent summary, kept from the same
@@ -29,7 +29,7 @@ impl ConversationViewState {
             printed_local_lines: 0,
             scroll_offset: 0,
             selection: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             file_click: crate::file_reveal::FileClick::default(),
             activity_rows: AgentActivityRows::default(),
             footer: render::FooterLive::default(),
@@ -71,7 +71,7 @@ impl ConversationViewState {
         self.printed_local_lines = 0;
         self.scroll_offset = 0;
         self.selection = None;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         self.file_click.cancel();
         self.activity_rows = AgentActivityRows::default();
         // The previous conversation's subagents are not this one's. The

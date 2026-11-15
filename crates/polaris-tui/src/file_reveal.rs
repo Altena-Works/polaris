@@ -1,9 +1,11 @@
-//! Reveal an explicitly clicked local file in Finder. No file body is opened.
+//! Reveal an explicitly clicked local file in Finder or File Explorer.
+//! No file body is opened.
 
 use crate::{render, selection};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 
 struct Pressed {
@@ -199,8 +201,8 @@ fn local_file(value: &str, cwd: &Path) -> Option<PathBuf> {
         return None;
     }
     let resolve = |value: &str| {
-        let path = if let Some(tail) = value.strip_prefix("~/") {
-            PathBuf::from(std::env::var_os("HOME")?).join(tail)
+        let path = if let Some(tail) = crate::file_input::home_tail(value) {
+            crate::file_input::home_directory()?.join(tail)
         } else {
             cwd.join(value)
         };
@@ -224,6 +226,12 @@ fn local_file(value: &str, cwd: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "macos")]
+pub(super) const REVEALED: &str = "Requested file reveal in Finder";
+#[cfg(windows)]
+pub(super) const REVEALED: &str = "Requested file reveal in File Explorer";
+
+#[cfg(target_os = "macos")]
 fn command(path: &Path) -> Command {
     let mut command = Command::new("/usr/bin/open");
     command
@@ -235,6 +243,7 @@ fn command(path: &Path) -> Command {
     command
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn reveal(path: &Path) -> Result<(), String> {
     if !path.is_absolute() || !path.is_file() {
         return Err("Cannot verify the clicked file".into());
@@ -242,6 +251,58 @@ pub(super) fn reveal(path: &Path) -> Result<(), String> {
     match command(path).status() {
         Ok(status) if status.success() => Ok(()),
         _ => Err("Failed to request reveal in Finder".into()),
+    }
+}
+
+/// Spec 4-6: File Explorer opens the folder with the file selected. No
+/// process is started and no file body is opened.
+#[cfg(windows)]
+pub(super) fn reveal(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() || !path.is_file() {
+        return Err("Cannot verify the clicked file".into());
+    }
+    let wide = shell_path(path).ok_or("Cannot verify the clicked file")?;
+    // The shell call needs a single-threaded apartment of its own; a
+    // short-lived thread leaves the TUI thread's COM state alone.
+    match std::thread::spawn(move || open_and_select(&wide)).join() {
+        Ok(true) => Ok(()),
+        _ => Err("Failed to request reveal in File Explorer".into()),
+    }
+}
+
+/// The shell parses display names and does not take the `\\?\` form that
+/// `canonicalize` returns.
+#[cfg(windows)]
+fn shell_path(path: &Path) -> Option<Vec<u16>> {
+    let text = path.to_str()?;
+    let plain = match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(text).to_owned(),
+    };
+    Some(plain.encode_utf16().chain(Some(0)).collect())
+}
+
+#[cfg(windows)]
+fn open_and_select(path: &[u16]) -> bool {
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    // SAFETY: `path` is NUL-terminated; S_OK and S_FALSE both need the
+    // matching CoUninitialize; the item list is freed once.
+    unsafe {
+        let flags = (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32;
+        if CoInitializeEx(std::ptr::null(), flags) < 0 {
+            return false;
+        }
+        let item = ILCreateFromPathW(path.as_ptr());
+        // cidl 0: the full item list names the one item to select.
+        let ok = !item.is_null() && SHOpenFolderAndSelectItems(item, 0, std::ptr::null(), 0) >= 0;
+        if !item.is_null() {
+            ILFree(item);
+        }
+        CoUninitialize();
+        ok
     }
 }
 
@@ -449,6 +510,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn finder_receives_a_literal_reveal_argument_without_a_shell() {
         let root = tempfile::tempdir().unwrap();
@@ -462,5 +524,65 @@ mod tests {
             command.get_args().collect::<Vec<_>>(),
             vec![std::ffi::OsStr::new("-R"), path.as_os_str()]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reveal_refuses_unverified_paths_before_the_shell() {
+        let root = tempfile::tempdir().unwrap();
+        for path in [
+            PathBuf::from("README.md"),
+            root.path().join("missing.txt"),
+            root.path().to_path_buf(),
+        ] {
+            assert_eq!(
+                reveal(&path),
+                Err("Cannot verify the clicked file".to_owned()),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_receives_the_plain_path_not_the_verbatim_form() {
+        let plain = |path: &str| String::from_utf16(&shell_path(Path::new(path)).unwrap()).unwrap();
+        assert_eq!(plain(r"\\?\C:\a b\日本語.txt"), "C:\\a b\\日本語.txt\0");
+        assert_eq!(
+            plain(r"\\?\UNC\server\share\c.txt"),
+            "\\\\server\\share\\c.txt\0"
+        );
+        assert_eq!(plain(r"C:\plain.txt"), "C:\\plain.txt\0");
+    }
+
+    /// `~\` and `~/` both start from the OS profile folder (spec 4-1), and a
+    /// bare name never does.
+    #[cfg(windows)]
+    #[test]
+    fn windows_home_clicks_resolve_from_the_profile_folder() {
+        let home = crate::file_input::home_directory().unwrap();
+        let Some((name, expected)) = std::fs::read_dir(&home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let path = entry.path().canonicalize().ok()?;
+                (!name.contains(' ')).then_some((name, path))
+            })
+            .next()
+        else {
+            eprintln!("no plain file in the profile folder; nothing to check");
+            return;
+        };
+        let other = tempfile::tempdir().unwrap();
+        for value in [format!("~\\{name}"), format!("~/{name}")] {
+            assert_eq!(
+                local_file(&value, other.path()),
+                Some(expected.clone()),
+                "{value}"
+            );
+        }
+        assert_eq!(local_file(&name, other.path()), None);
     }
 }
