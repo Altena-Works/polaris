@@ -213,7 +213,7 @@ processが動く。
 
 残留・port占有・回収漏れ。
 
-呼び出し側 36件。
+呼び出し側 37件。
 
 - `crates/polaris-auth/src/accounts/directory.rs:1352`
 - `crates/polaris-auth/src/accounts/directory.rs:1405`
@@ -230,7 +230,8 @@ processが動く。
 - `crates/polaris-core/src/managed_runtime.rs:222`
 - `crates/polaris-core/src/mcp/setup/launcher.rs:386`
 - `crates/polaris-core/src/mcp/setup/launcher.rs:509`
-- `crates/polaris-core/src/project_git.rs:52`
+- `crates/polaris-core/src/project_git.rs:61`
+- `crates/polaris-core/src/project_git/windows.rs:142`
 - `crates/polaris-core/src/sync/repository.rs:50`
 - `crates/polaris-core/src/translation.rs:772`
 - `crates/polaris-provider/src/decision/semif.rs:121`
@@ -256,14 +257,16 @@ processが動く。
 
 利用者のrepositoryが変わる。
 
-呼び出し側 13件。
+呼び出し側 15件。
 
 - `crates/polaris-cli/src/handoff.rs:10`
 - `crates/polaris-cli/src/handoff.rs:51`
 - `crates/polaris-cli/src/handoff.rs:78`
 - `crates/polaris-cli/src/setting.rs:97`
 - `crates/polaris-core/src/management_effect/workspace_change.rs:57`
-- `crates/polaris-core/src/project_git.rs:42`
+- `crates/polaris-core/src/project_git.rs:16`
+- `crates/polaris-core/src/project_git.rs:51`
+- `crates/polaris-core/src/project_git/windows.rs:132`
 - `crates/polaris-core/src/recipe/git.rs:9`
 - `crates/polaris-core/src/recipe/git.rs:72`
 - `crates/polaris-core/src/sync/repository.rs:49`
