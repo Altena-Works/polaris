@@ -1,0 +1,4 @@
+# Every text file is LF in every checkout. include_str!/include_bytes! embed
+# file bytes verbatim, so a CRLF checkout (Git for Windows defaults to
+# core.autocrlf=true) changed the embedded skill text, scripts and fixtures.
+* text=auto eol=lf
