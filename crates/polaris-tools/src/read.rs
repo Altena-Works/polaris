@@ -588,6 +588,8 @@ mod tests {
         assert!(matches!(err, ToolError::NotAFile(_)));
     }
 
+    // Control characters in file names cannot exist on Windows (NTFS).
+    #[cfg(unix)]
     #[test]
     fn directory_listing_is_sorted_kinded_and_escapes_names() {
         let dir = tempfile::tempdir().expect("can't create temp directory");
@@ -695,6 +697,8 @@ mod tests {
         );
     }
 
+    // Control characters in file names cannot exist on Windows (NTFS).
+    #[cfg(unix)]
     #[test]
     fn directory_listing_reports_a_name_that_cannot_fit_the_byte_cap() {
         let dir = tempfile::tempdir().expect("can't create temp directory");
