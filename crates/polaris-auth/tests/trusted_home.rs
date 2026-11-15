@@ -1,4 +1,7 @@
 //! Trusted home protection without environment variables, including credential rotation.
+// Unix registers an explicit home. Windows takes the home only from the OS
+// (spec 4-1) and has its own protection tests, so this is Unix-only.
+#![cfg(unix)]
 use polaris_auth::protection::{use_trusted_home, with_protected_paths};
 
 #[test]
