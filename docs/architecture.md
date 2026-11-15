@@ -157,7 +157,7 @@ processが動く。
 
 実装: `crates/polaris-sandbox/src/lib.rs`、`crates/polaris-sandbox/src/controlled.rs`
 
-呼び出し側 48件。
+呼び出し側 49件。
 
 - `crates/polaris-cli/src/main.rs:2683`
 - `crates/polaris-cli/src/main.rs:2736`
@@ -203,8 +203,9 @@ processが動く。
 - `crates/polaris-sandbox/src/confine.rs:999`
 - `crates/polaris-sandbox/src/confine.rs:1120`
 - `crates/polaris-sandbox/src/confine.rs:1144`
-- `crates/polaris-tools/src/bash.rs:9`
-- `crates/polaris-tools/src/bash.rs:18`
+- `crates/polaris-tools/src/bash.rs:10`
+- `crates/polaris-tools/src/bash.rs:20`
+- `crates/polaris-tools/src/bash.rs:29`
 - `crates/polaris-tools/src/write.rs:10`
 - `crates/polaris-tools/src/write.rs:40`
 
@@ -248,7 +249,7 @@ processが動く。
 - `crates/polaris-sandbox/src/confine.rs:1014`
 - `crates/polaris-sandbox/src/confine.rs:1052`
 - `crates/polaris-sandbox/src/confine.rs:1088`
-- `crates/polaris-tui/src/clipboard.rs:67`
+- `crates/polaris-tui/src/clipboard.rs:184`
 - `crates/polaris-tui/src/file_reveal.rs:228`
 
 ### gitの呼出し
