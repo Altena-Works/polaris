@@ -1,15 +1,17 @@
 //! Copies text to the system clipboard. macOS uses `/usr/bin/pbcopy`, whose
 //! exit status confirms whether the write reached the pasteboard. Other
-//! terminals use OSC 52 as the portable fallback. Treating a successful tty
+//! terminals use OSC 52 as the portable fallback; Windows writes the Win32
+//! clipboard and reads it back, because conhost ignores OSC 52. Treating a successful tty
 //! write as a successful copy on macOS produced a false confirmation whenever
 //! the terminal ignored OSC 52.
 
+#[cfg(any(not(windows), test))]
 use std::io::Write;
 
 /// Maximum raw bytes base64-encoded into an OSC 52 sequence — matches
 /// codex's own limit, well past anything a single reply's text will hit
 /// while still bounding worst-case escape-sequence size.
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
 const OSC52_MAX_RAW_BYTES: usize = 100_000;
 
 /// Builds the OSC 52 escape sequence that sets the terminal clipboard to
@@ -17,7 +19,7 @@ const OSC52_MAX_RAW_BYTES: usize = 100_000;
 /// since tmux otherwise swallows the raw sequence instead of forwarding it
 /// to the outer terminal. Errors (instead of silently truncating) when
 /// `text` exceeds `OSC52_MAX_RAW_BYTES`.
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
 fn osc52_sequence(text: &str, tmux: bool) -> Result<String, String> {
     use base64::Engine;
     let raw_bytes = text.len();
@@ -34,7 +36,7 @@ fn osc52_sequence(text: &str, tmux: bool) -> Result<String, String> {
     }
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
 fn write_osc52_to_writer(mut writer: impl Write, sequence: &str) -> Result<(), String> {
     writer
         .write_all(sequence.as_bytes())
@@ -54,9 +56,124 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     {
         copy_with_pbcopy(text)
     }
-    #[cfg(not(target_os = "macos"))]
+    // conhost ignores OSC 52, so a tty write there confirmed nothing (spec 4-6).
+    #[cfg(windows)]
+    {
+        windows_clipboard::copy(text)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         copy_with_osc52(text)
+    }
+}
+
+/// Win32 clipboard: CF_UNICODETEXT is written, then read back so a copy is
+/// reported only when the clipboard holds exactly this text.
+#[cfg(windows)]
+mod windows_clipboard {
+    use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    };
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+    /// Same bound as the OSC 52 path, so no platform copies unbounded text.
+    const MAX_BYTES: usize = 100_000;
+
+    /// Closes the clipboard on every path once it was opened.
+    struct Opened;
+    impl Opened {
+        fn new() -> Result<Self, String> {
+            // Another process may hold the clipboard for a moment.
+            for _ in 0..10 {
+                // SAFETY: a null owner window is allowed.
+                if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                    return Ok(Self);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err("the clipboard is in use by another program".into())
+        }
+    }
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            // SAFETY: this value exists only while the clipboard is open.
+            unsafe { CloseClipboard() };
+        }
+    }
+
+    pub(super) fn copy(text: &str) -> Result<(), String> {
+        if text.len() > MAX_BYTES {
+            return Err(format!(
+                "text too large to copy ({} bytes; max {MAX_BYTES})",
+                text.len()
+            ));
+        }
+        let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let bytes = wide.len() * 2;
+        {
+            let _open = Opened::new()?;
+            // SAFETY: the clipboard is open by this thread.
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err("failed to empty the clipboard".into());
+            }
+            // SAFETY: GlobalAlloc returns null or a movable block of `bytes`.
+            let memory: HGLOBAL = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
+            if memory.is_null() {
+                return Err("failed to allocate clipboard memory".into());
+            }
+            // SAFETY: the block is at least `bytes` long while locked.
+            let target = unsafe { GlobalLock(memory) }.cast::<u16>();
+            if target.is_null() {
+                unsafe { GlobalFree(memory) };
+                return Err("failed to lock clipboard memory".into());
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
+                GlobalUnlock(memory);
+            }
+            // On success the system owns `memory`; on failure it is still ours.
+            // SAFETY: the clipboard is open and emptied by this thread.
+            if unsafe { SetClipboardData(u32::from(CF_UNICODETEXT), memory) }.is_null() {
+                unsafe { GlobalFree(memory) };
+                return Err("failed to set the clipboard".into());
+            }
+        }
+        if read()?.as_deref() == Some(text) {
+            Ok(())
+        } else {
+            Err("the clipboard did not keep the copied text".into())
+        }
+    }
+
+    pub(super) fn read() -> Result<Option<String>, String> {
+        let _open = Opened::new()?;
+        // SAFETY: the clipboard is open; the handle is owned by the system.
+        let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT)) };
+        if handle.is_null() {
+            return Ok(None);
+        }
+        let memory: HGLOBAL = handle;
+        // SAFETY: a CF_UNICODETEXT handle is a global memory block.
+        let size = unsafe { GlobalSize(memory) } / 2;
+        let source = unsafe { GlobalLock(memory) }.cast::<u16>();
+        if source.is_null() {
+            return Err("failed to read the clipboard".into());
+        }
+        // SAFETY: `size` u16 units are readable while locked.
+        let units = unsafe { std::slice::from_raw_parts(source, size) };
+        let end = units
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(units.len());
+        let value = String::from_utf16(&units[..end]);
+        unsafe { GlobalUnlock(memory) };
+        value
+            .map(Some)
+            .map_err(|_| "the clipboard text is not valid".into())
     }
 }
 
@@ -91,7 +208,7 @@ fn copy_with_pbcopy(text: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn copy_with_osc52(text: &str) -> Result<(), String> {
     let tmux = std::env::var_os("TMUX").is_some();
     let sequence = osc52_sequence(text, tmux)?;
@@ -267,5 +384,14 @@ mod tests {
             Ok(())
         });
         assert!(status.contains("copied"));
+    }
+
+    /// Refused before the clipboard is opened, so the user's clipboard is
+    /// never touched by tests.
+    #[cfg(windows)]
+    #[test]
+    fn windows_copy_refuses_oversized_text_before_opening_the_clipboard() {
+        let error = super::windows_clipboard::copy(&"x".repeat(100_001)).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
     }
 }
