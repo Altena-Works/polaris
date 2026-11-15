@@ -58,6 +58,16 @@ const DENIED_NAMES: &[&str] = &[
 const DENIED_EXTS: &[&str] = &["pem", "key", "p12", "pfx", "pub", "p8", "jks", "keystore"];
 
 pub fn is_denied(path: &Path) -> bool {
+    // Windows opens `name:stream`, `name.` and `name ` as `name`; judge the
+    // name Windows actually opens.
+    #[cfg(windows)]
+    let normalized = windows::normalized(path);
+    #[cfg(windows)]
+    let path = normalized.as_path();
+    #[cfg(windows)]
+    if windows::is_denied(path) {
+        return true;
+    }
     for c in path.components() {
         let s = c.as_os_str().to_string_lossy().to_lowercase();
         if DENIED_DIRS.iter().any(|d| s == *d) {
@@ -100,6 +110,79 @@ pub fn is_denied(path: &Path) -> bool {
         return true;
     }
     false
+}
+
+/// Windows-only rows (spec 4-5). Unix spellings with `:` or trailing dots are
+/// real, distinct names there, so none of this applies outside Windows.
+#[cfg(windows)]
+mod windows {
+    use std::path::{Component, Path, PathBuf};
+
+    /// Drop an alternate data stream suffix and trailing dots and spaces from
+    /// every normal component, as Win32 path normalization does.
+    pub(super) fn normalized(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::Normal(name) => {
+                    let name = name.to_string_lossy();
+                    let name = name.split(':').next().unwrap_or_default();
+                    let name = name.trim_end_matches(['.', ' ']);
+                    out.push(if name.is_empty() { "." } else { name });
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+
+    fn lowered(path: &Path) -> Vec<String> {
+        path.components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name.to_string_lossy().to_lowercase()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn contains(components: &[String], run: &[&str]) -> bool {
+        components
+            .windows(run.len())
+            .any(|window| window.iter().zip(run).all(|(a, b)| a == b))
+    }
+
+    pub(super) fn is_denied(path: &Path) -> bool {
+        let components = lowered(path);
+        if components.iter().any(|name| name == ".azure") {
+            return true;
+        }
+        // DPAPI credential blobs and master keys.
+        if contains(
+            &components,
+            &["appdata", "roaming", "microsoft", "credentials"],
+        ) || contains(
+            &components,
+            &["appdata", "local", "microsoft", "credentials"],
+        ) || contains(&components, &["appdata", "roaming", "microsoft", "protect"])
+        {
+            return true;
+        }
+        let Some(name) = components.last() else {
+            return false;
+        };
+        // Chromium browsers (Chrome, Edge, Brave) keep profiles under
+        // AppData\Local\...\User Data; Firefox under Roaming\Mozilla.
+        if contains(&components, &["appdata", "local"])
+            && components.iter().any(|part| part == "user data")
+            && matches!(name.as_str(), "login data" | "cookies")
+        {
+            return true;
+        }
+        contains(
+            &components,
+            &["appdata", "roaming", "mozilla", "firefox", "profiles"],
+        ) && matches!(name.as_str(), "logins.json" | "cookies.sqlite" | "key4.db")
+    }
 }
 
 /// OAuth/API stores, their atomic-write temporary files and MCP detector sources
@@ -395,6 +478,61 @@ mod tests {
             // the middle of a file name.
             "/home/u/proj/src/jks_parser.rs",
             "/home/u/proj/notes/keystore-migration.md",
+        ] {
+            assert!(!is_denied(Path::new(p)), "{p} should be allowed");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_aliases_reach_the_name_windows_opens() {
+        for p in [
+            r"C:\Users\u\.ssh.\id_rsa",
+            r"C:\Users\u\.ssh\id_rsa:$DATA",
+            r"C:\Users\u\proj\.env::$DATA",
+            r"C:\Users\u\proj\.env.",
+            r"C:\Users\u\proj\.env ",
+            r"C:\Users\u\proj\server.pem. . ",
+            r"C:\Users\u\.polaris\auth.json:stream",
+        ] {
+            assert!(is_denied(Path::new(p)), "{p} should be denied");
+        }
+        for p in [
+            r"C:\Users\u\proj\src\main.rs",
+            r"C:\Users\u\proj\notes.v1.md",
+            r"C:\Users\u\proj\envoy\config.yaml",
+        ] {
+            assert!(!is_denied(Path::new(p)), "{p} should be allowed");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_credential_and_browser_stores_are_denied() {
+        for p in [
+            r"C:\Users\u\AppData\Roaming\Microsoft\Credentials\DFBE70A7E5CC19A3",
+            r"C:\Users\u\AppData\Local\Microsoft\Credentials\0A1B",
+            r"C:\Users\u\AppData\Roaming\Microsoft\Protect\S-1-5-21-1\key",
+            r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Default\Login Data",
+            r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Default\Network\Cookies",
+            r"C:\Users\u\AppData\Local\Microsoft\Edge\User Data\Profile 1\Login Data",
+            r"C:\Users\u\AppData\Local\BraveSoftware\Brave-Browser\User Data\Default\Cookies",
+            r"C:\Users\u\AppData\Roaming\Mozilla\Firefox\Profiles\x.default\logins.json",
+            r"C:\Users\u\AppData\Roaming\Mozilla\Firefox\Profiles\x.default\cookies.sqlite",
+            r"C:\Users\u\AppData\Roaming\Mozilla\Firefox\Profiles\x.default\key4.db",
+            r"C:\Users\u\.azure\msal_token_cache.json",
+            r"c:\users\u\appdata\local\google\chrome\user data\default\login data",
+        ] {
+            assert!(is_denied(Path::new(p)), "{p} should be denied");
+        }
+        for p in [
+            // Same names outside the browser profile stores.
+            r"C:\Users\u\proj\docs\Login Data",
+            r"C:\Users\u\proj\src\cookies.rs",
+            r"C:\Users\u\proj\Cookies",
+            r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Default\Preferences",
+            r"C:\Users\u\proj\azure\deploy.bicep",
+            r"C:\Users\u\proj\Protect\notes.md",
         ] {
             assert!(!is_denied(Path::new(p)), "{p} should be allowed");
         }
