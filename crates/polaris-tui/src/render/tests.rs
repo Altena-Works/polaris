@@ -229,7 +229,11 @@ fn startup_title_places_the_gray_package_version_after_polaris() {
 
 #[test]
 fn composer_displays_file_name_and_places_the_caret_after_the_whole_block() {
+    // A local file URL needs a drive on Windows.
+    #[cfg(not(windows))]
     let input = "確認 [file](file:///tmp/%E8%B3%87%E6%96%99.txt)";
+    #[cfg(windows)]
+    let input = "確認 [file](file:///C:/tmp/%E8%B3%87%E6%96%99.txt)";
     let backend = TestBackend::new(80, 12);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal

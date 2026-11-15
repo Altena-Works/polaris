@@ -66,8 +66,8 @@ fn local_url(text: &str) -> Option<PathBuf> {
 fn file_block(value: &str) -> Option<String> {
     let path = if value.starts_with("file:") {
         local_url(value)?
-    } else if let Some(tail) = value.strip_prefix("~/") {
-        PathBuf::from(std::env::var_os("HOME")?).join(tail)
+    } else if let Some(tail) = home_tail(value) {
+        home_directory()?.join(tail)
     } else {
         let path = Path::new(value);
         if !path.is_absolute() {
@@ -95,6 +95,42 @@ fn file_block(value: &str) -> Option<String> {
     Some(format!("{PREFIX}{url})"))
 }
 
+/// `~/` (and on Windows also `~\`) at the start of a dropped path.
+fn home_tail(value: &str) -> Option<&str> {
+    #[cfg(windows)]
+    if let Some(tail) = value.strip_prefix("~\\") {
+        return Some(tail);
+    }
+    value.strip_prefix("~/")
+}
+
+#[cfg(not(windows))]
+fn home_directory() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// Windows takes the profile folder from the OS, never HOME or USERPROFILE
+/// (spec 4-1).
+#[cfg(windows)]
+fn home_directory() -> Option<PathBuf> {
+    polaris_auth::protection::trusted_windows_user_home().ok()
+}
+
+/// Windows paths use `\` as the separator, and Windows terminals quote a
+/// dropped path with spaces in double quotes rather than escaping it, so `\`
+/// is never an escape there.
+const BACKSLASH_ESCAPES: bool = !cfg!(windows);
+
+/// `C:\` or `C:/`: the start of an absolute Windows drive path.
+fn drive_start(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    cfg!(windows)
+        && bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
 // Decode quoting and backslash escaping as data. No shell, variable expansion,
 // command substitution, file body, or network operation is involved.
 fn path_words(text: &str) -> Option<Vec<String>> {
@@ -108,7 +144,7 @@ fn path_words(text: &str) -> Option<Vec<String>> {
             escaped = false;
             continue;
         }
-        if c == '\\' && quote != Some('\'') {
+        if BACKSLASH_ESCAPES && c == '\\' && quote != Some('\'') {
             escaped = true;
             continue;
         }
@@ -193,7 +229,7 @@ fn tail_link(buffer: &str, cursor: usize) -> Option<(usize, usize, String)> {
     let candidates = buffer[..end]
         .char_indices()
         .filter(|(index, c)| {
-            matches!(*c, '/' | '~' | '\'' | '"' | 'f')
+            (matches!(*c, '/' | '~' | '\'' | '"' | 'f') || drive_start(&buffer[*index..]))
                 && (*index == 0 || buffer[..*index].ends_with(char::is_whitespace))
         })
         .map(|(index, _)| index)
@@ -237,7 +273,9 @@ pub(super) fn displayed_prefix(text: &str, cursor: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::{InputAction, apply_key};
+    #[cfg(not(windows))]
+    use crate::input::InputAction;
+    use crate::input::apply_key;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     #[test]
@@ -270,6 +308,8 @@ mod tests {
         assert_eq!(displayed_prefix(&buffer, cursor), "確認 [資料 (1).txt] ");
     }
 
+    // macOS terminals escape spaces in a dropped path with a backslash.
+    #[cfg(not(windows))]
     #[test]
     fn raw_terminal_drop_and_restored_text_keep_the_link_boundaries() {
         let root = tempfile::tempdir().unwrap();
@@ -349,5 +389,32 @@ mod tests {
             .is_err()
         );
         assert_eq!(buffer, "unchanged");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_terminal_drop_quotes_paths_with_spaces() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("my file.txt");
+        std::fs::write(&path, "synthetic").unwrap();
+        let mut buffer = format!("read \"{}\" ", path.display());
+        let mut cursor = buffer.len();
+        assert!(normalize_tail(&mut buffer, &mut cursor));
+        assert_eq!(blocks(&buffer).len(), 1);
+        assert_eq!(displayed_prefix(&buffer, cursor), "read [my file.txt]");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_backslash_is_a_separator_and_drive_paths_start_a_drop() {
+        assert_eq!(
+            path_words(r"C:\a\b.txt D:/c.txt"),
+            Some(vec![r"C:\a\b.txt".to_owned(), "D:/c.txt".to_owned()])
+        );
+        assert!(drive_start(r"C:\x") && drive_start("d:/x"));
+        assert!(!drive_start("C:x") && !drive_start(r"\\server\share") && !drive_start(r"1:\x"));
+        assert_eq!(home_tail(r"~\docs\a.txt"), Some(r"docs\a.txt"));
+        assert_eq!(home_tail("~/docs/a.txt"), Some("docs/a.txt"));
+        assert_eq!(home_tail("docs"), None);
     }
 }
