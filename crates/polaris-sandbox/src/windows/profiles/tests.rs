@@ -1,3 +1,4 @@
+//! Profile ledger units plus the pinned U5 fixture manifest shared by native phases.
 use super::*;
 use polaris_auth::protection::WindowsPrivateRoot;
 use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;

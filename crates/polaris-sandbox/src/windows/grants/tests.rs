@@ -1,3 +1,4 @@
+//! Grant journal units: exact deltas, the auto-inherit latch, revoke and private storage.
 use super::*;
 use polaris_auth::protection::WindowsPrivateRoot;
 

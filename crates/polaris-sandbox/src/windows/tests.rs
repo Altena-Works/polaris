@@ -1,3 +1,4 @@
+//! Windows process owner: command lines, capture bounds, job flags and live U5 runs.
 use super::*;
 use crate::controlled::capture::LIMIT;
 

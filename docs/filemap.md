@@ -65,6 +65,7 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `quota.rs` — Pure quota validation and account selection.
 - `store.rs` — Storage for credentials. `~/.polaris/auth.json`, 0600, atomic writes.
 - `token.rs` — Exchange and refresh against `/oauth/token`.
+- `windows_store.rs` — Native credential storage. Product installation is explicit and host-owned;
 
 ## `crates/polaris-auth/src/accounts`
 
@@ -73,6 +74,10 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `observation.rs` — M5-3b: the usage fetch job, its memory-only cache and the selection input
 - `owner.rs` — M5-2c: tokens bound to one registration, a single refresh owner per slot
 - `store.rs` — Durable account registry: schema, deterministic transitions and exact
+
+## `crates/polaris-auth/src/accounts/directory`
+
+- `windows.rs` — Private Windows account infrastructure. Registry envelopes remain schema 1;
 
 ## `crates/polaris-auth/src/accounts/observation`
 
@@ -89,6 +94,18 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 ## `crates/polaris-auth/src/git_credentials`
 
 - `runner_tests.rs` — Git credential runner authorization, execution and replay regression tests.
+
+## `crates/polaris-auth/src/login`
+
+- `windows.rs` — Native browser dispatch. The authorization URL is one shell item, never a
+
+## `crates/polaris-auth/src/login/windows`
+
+- `tests.rs` — Windows login browser dispatch: trusted URLs only, sanitized failures and COM balance.
+
+## `crates/polaris-auth/src/protection`
+
+- `windows_home.rs` — OS-sourced Windows profile paths. This does not enable authentication stores.
 
 ## `crates/polaris-auth/src/quota`
 
@@ -157,10 +174,12 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `startup_selection.rs` — Platform-independent startup defaults and explicit selection precedence.
 - `strict_history_tests.rs` — Exercises the CLI history constructor through persisted retrieval and a counting judge.
 - `sync.rs` — M7b-5: the `polaris sync` entry points. Every command works on this
+- `windows_grants.rs` — Host-owned grant management; no model/provider or authentication refresh.
 
 ## `crates/polaris-cli/src/bin`
 
 - `polaris-git-askpass.rs` — The only credential handoff executable used by C08/C10 Git children.
+- `polaris-helper.rs` — Dedicated read/apply process; no host CLI, provider, account or TUI dispatch.
 
 ## `crates/polaris-cli/src/tests`
 
@@ -287,6 +306,7 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `turn_intent.rs` — What one user turn is, along several axes at once.
 - `turn_memory.rs` — `turn-only`: each user turn sees only itself and an external memory.
 - `windows_fs.rs` — Windows filesystem primitives remain private until owner integration.
+- `windows_helper_host.rs` — Current process admission is shared with every normal Windows host entry.
 - `workflow.rs` — Explicit workflow focus, independent of tool permissions and completion evidence.
 - `workflow_artifact_store.rs` — Private immutable bodies for the durable workflow artifact graph.
 - `workspace_apply.rs` — Unix file-only apply-back with retained originals and a durable intent journal.
@@ -314,6 +334,11 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `protected.rs` — Deterministic protected-span extraction and restoration.
 - `shadow.rs` — Host-owned shadow finalization journal and bounded worker.
 - `tests.rs` — Regression tests for answer finalization identities, evidence, and delivery policy.
+
+## `crates/polaris-core/src/apply_intent`
+
+- `generic_join.rs` — Exact canonical joins shared by host owners; no filesystem permission is granted here.
+- `windows.rs` — Native read capabilities for existing canonical apply-intent evidence.
 
 ## `crates/polaris-core/src/audit`
 
@@ -401,6 +426,10 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 
 - `structured_attempt.rs` — Durable structured-summary receipts owned by the existing conversation lock.
 - `windows_store_tests.rs` — Windows conversation storage, publication, locking and refusal regression tests.
+
+## `crates/polaris-core/src/conversation_state/structured_attempt`
+
+- `windows.rs` — Native I/O only; source/turn/receipt validation stays in the shared owner.
 
 ## `crates/polaris-core/src/decision_bands`
 
@@ -686,6 +715,7 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `generation.rs` — Durable management-effect generations, checkpoints and sealed archives.
 - `mcp_change.rs` — MCP project admission changes retain the registry CAS owner and effect journal.
 - `memory_change.rs` — One project owner for explicit import, embedding, indexing and session forgetting.
+- `startup.rs` — Windows local-session startup recovery under the actual project EX lease.
 - `store.rs` — Lease-bound management-effect journal storage and validation.
 - `tests.rs` — Management-effect ownership, journal and recovery regression tests.
 - `v2.rs` — Version-two management contracts. Durable publication is owned by the
@@ -695,6 +725,7 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 ## `crates/polaris-core/src/management_effect/generation`
 
 - `migration_v2.rs` — Immutable, whole-generation v1 -> v2 transformation.
+- `windows_joined.rs` — Exact-prefix joined seals using retained native directories and files.
 
 ## `crates/polaris-core/src/management_effect/generation/migration_v2`
 
@@ -718,6 +749,10 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 
 - `reducer.rs` — V2 lifecycle replay. The store supplies durable ledger proofs; this module
 - `tests.rs` — Management effect v2 request, snapshot and successor validation tests.
+
+## `crates/polaris-core/src/management_effect/workflow_change`
+
+- `windows.rs` — Native capabilities for the unchanged local workflow descriptor protocol.
 
 ## `crates/polaris-core/src/mcp`
 
@@ -950,6 +985,11 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 
 - `windows_tests.rs` — Windows session persistence, lifecycle and unsupported storage refusal tests.
 
+## `crates/polaris-core/src/session_switch`
+
+- `windows.rs` — Native private capabilities for the existing session-switch protocol.
+- `windows_tests.rs` — Windows session-switch moves, descriptor refusal and reopen recovery on native storage.
+
 ## `crates/polaris-core/src/similarity`
 
 - `sample.rs` — Reading folders into the shape the comparison takes.
@@ -1119,6 +1159,18 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `linux_apply_intent_restart.rs` — Local XFS restart acceptance. Phase fixtures use the public canonical wire
 - `linux_filesystem_acceptance.rs` — Explicit, disposable-root acceptance probe for Linux filesystem primitives.
 - `memory_screen.rs` — Pins how much of this repository's own code the turn-only memory's screen redacts.
+- `windows_composite.rs` — Production ordinary admission: inspect existing records with actual EX/SH.
+- `windows_intent_reader.rs` — Existing canonical evidence read by the production native inspection boundary.
+- `windows_joined_recovery.rs` — Real entry/lease tests of metadata-only joined recovery; no source apply runs.
+- `windows_management_runtime.rs` — Production-library management records with actual entry and native leases.
+- `windows_project_mutation.rs` — Production-library tests: no cfg(test) owner or injected entry verifier.
+- `windows_session_manager.rs` — Production admission ledger: native private storage and real entry admission.
+- `windows_session_settings.rs` — Production settings owner: native publication, private roots and actual entry.
+- `windows_session_store.rs` — Link the production library: fixture environment is not entry authority.
+- `windows_session_switch.rs` — Real entry/lease session switching and fresh-process reopen, without providers.
+- `windows_startup.rs` — Windows startup ordering with real entry, EX/SH leases and cold restarts.
+- `windows_structured_history.rs` — Production Structured10 with synthetic providers and protected native receipts.
+- `windows_workflow_change.rs` — Production workflow metadata owner with actual Windows entry and restart.
 
 ## `crates/polaris-core/tests/support`
 
@@ -1366,6 +1418,10 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `budget.rs` — Run-owned catalog accounting, independent of connection and future lifetimes.
 - `index.rs` — Host-owned tool summaries saved by a dedicated catalog check. Text is
 
+## `crates/polaris-mcp/src/entry_gate`
+
+- `windows.rs` — Process-lifetime Windows legacy admission; V2 migration remains refused.
+
 ## `crates/polaris-mcp/src/store`
 
 - `documents_v2.rs` — Closed v2 document envelopes for the store migration coordinator.
@@ -1582,10 +1638,38 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `macos.rs` — macOS enforcement. Builds a Seatbelt profile at runtime and launches the
 - `policy.rs` — Policy and writable roots. Roots are normalized at construction time.
 - `stage.rs` — Stage the helper binary outside the writable roots.
+- `windows.rs` — Windows process ownership. Confined tokens/grants are admitted separately;
+
+## `crates/polaris-sandbox/src/controlled`
+
+- `capture.rs` — Shared bounded capture; platform readers decide how to obtain each chunk.
 
 ## `crates/polaris-sandbox/src/controlled/native`
 
 - `managed.rs` — Long-lived stdio uses the same native preparation, reservation and unreaped
+
+## `crates/polaris-sandbox/src/windows`
+
+- `broker.rs` — Broker v1 has no Windows execution/ownership protocol. Refuse opt-in before
+- `grants.rs` — Durable exact DACL deltas and job references. Ordinary Windows execution
+- `helper.rs` — OS attestations for the dedicated Windows helper. Wire context is metadata,
+- `profiles.rs` — Profile ownership is established by a private ledger and native identities,
+- `tests.rs` — Windows process owner: command lines, capture bounds, job flags and live U5 runs.
+
+## `crates/polaris-sandbox/src/windows/grants`
+
+- `acl.rs` — Security-significant owner/group/DACL snapshot. SACLs are never requested or set.
+- `live_tests.rs` — Explicit external-only, disposable fixture phases. Never run implicitly as
+- `runtime.rs` — Private durable ownership of named, non-inheritable kill-on-close jobs.
+- `tests.rs` — Grant journal units: exact deltas, the auto-inherit latch, revoke and private storage.
+
+## `crates/polaris-sandbox/src/windows/helper`
+
+- `live_tests.rs` — Explicit disposable native phases. No fixture capability is exported by a
+
+## `crates/polaris-sandbox/src/windows/profiles`
+
+- `tests.rs` — Profile ledger units plus the pinned U5 fixture manifest shared by native phases.
 
 ## `crates/polaris-sandbox/tests`
 
@@ -1667,11 +1751,18 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `read.rs` — read tool. Line numbers are attached to the output so the model can
 - `schema_validate.rs` — subagent の結果を、型が宣言した JSON Schema に照合するだけの薄い
 - `skill.rs` — skill tool. Returns the body on an exact name match, otherwise returns a
+- `windows_helper.rs` — Dedicated bounded read/apply protocol. No provider/account/TUI dispatcher.
+- `windows_helper_host.rs` — Host-only staging and bounded native helper dispatch. Ordinary TUI admission
 - `write.rs` — `write` tool. The actual write happens inside a confined child process.
+
+## `crates/polaris-tools/src/account_home`
+
+- `windows.rs` — Trusted OS account home lookup. Never consults or changes the environment.
 
 ## `crates/polaris-tools/src/entry_kernel`
 
 - `package.rs` — Closed inventory of the actual macOS package used for migration admission.
+- `windows.rs` — Windows legacy admission only. No Unix V2 anchor or migration authority.
 
 ## `crates/polaris-tools/src/path_policy`
 

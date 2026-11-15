@@ -1,3 +1,4 @@
+//! Windows login browser dispatch: trusted URLs only, sanitized failures and COM balance.
 use super::*;
 use crate::{accounts::owner::AccountOwner, login, store, token};
 use std::{

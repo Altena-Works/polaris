@@ -1,3 +1,4 @@
+//! Windows session-switch moves, descriptor refusal and reopen recovery on native storage.
 use super::*;
 use crate::project_mutation::ProjectMutationOwnerV1;
 use polaris_auth::protection::{WindowsFamilyDirectory, WindowsPrivateRoot};
