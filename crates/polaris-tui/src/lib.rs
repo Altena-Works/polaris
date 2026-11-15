@@ -10768,19 +10768,31 @@ fn apply_slash_action(
             SlashOutcome::Continue
         }
         slash::Action::Diff => {
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 *status = Status::Error("/diff is not yet available on Windows".into());
                 SlashOutcome::Continue
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 #[cfg(not(target_os = "linux"))]
                 const MAX_DIFF_LINES: usize = 200;
                 let text = (|| -> Result<String, String> {
                     let project_root = polaris_core::project::resolve_root(cwd);
+                    #[cfg(unix)]
                     let root = std::fs::File::open(project_root)
                         .map_err(|_| "Cannot retrieve Git information".to_string())?;
+                    // A directory handle needs backup semantics on Windows.
+                    #[cfg(windows)]
+                    let root = {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                            .open(project_root)
+                            .map_err(|_| "Cannot retrieve Git information".to_string())?
+                    };
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
                     let read = |args: &[&str]| {
                         polaris_core::project_git::read_only_git(&root, args, deadline)

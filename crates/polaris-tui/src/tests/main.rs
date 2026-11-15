@@ -7935,7 +7935,7 @@ fn handle_permissions_does_not_accept_a_selection_when_limits_cannot_be_shown() 
 }
 
 #[test]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn diff_reports_no_changes_outside_a_git_repository() {
     // A missing repository is reported as local content, not a crash.
     let mut session = Session::default();
@@ -8016,7 +8016,7 @@ fn help_lists_the_fifteen_commands_in_order_then_the_keys() {
 }
 
 #[test]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn diff_shows_no_changes_in_a_clean_git_repository() {
     let dir = tempfile::tempdir().expect("temp dir");
     let run = |args: &[&str]| {
@@ -8054,7 +8054,7 @@ fn diff_shows_no_changes_in_a_clean_git_repository() {
 }
 
 #[test]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn diff_shows_an_actual_uncommitted_change() {
     let dir = tempfile::tempdir().expect("temp dir");
     let run = |args: &[&str]| {
@@ -8095,7 +8095,7 @@ fn diff_shows_an_actual_uncommitted_change() {
 }
 
 #[test]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn diff_shows_untracked_file_in_an_unborn_repository() {
     let dir = tempfile::tempdir().expect("temp dir");
     let init = std::process::Command::new("git")
@@ -8128,7 +8128,7 @@ fn diff_shows_untracked_file_in_an_unborn_repository() {
 }
 
 #[test]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn diff_shows_staged_file_in_an_unborn_repository() {
     let dir = tempfile::tempdir().expect("temp dir");
     let run = |args: &[&str]| {
@@ -8165,7 +8165,7 @@ fn diff_shows_staged_file_in_an_unborn_repository() {
 }
 
 #[test]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn diff_hostile_environment_child() {
     let Some(project) = std::env::var_os("POLARIS_T13_CHILD_TARGET") else {
         return;
@@ -8251,6 +8251,49 @@ fn diff_ignores_hostile_git_environment() {
             .env("POLARIS_T13_GIT_MARKER", &marker);
     });
     assert!(!marker.exists(), "fake git on PATH must not run");
+}
+
+/// Windows: the child's GIT_DIR/GIT_WORK_TREE point at another repository
+/// and its PATH holds only an empty directory; /diff still reads the
+/// project with Git for Windows from its registered install.
+#[test]
+#[cfg(windows)]
+fn diff_ignores_hostile_git_environment_on_windows() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let target = dir.path().join("target");
+    let outside = dir.path().join("outside");
+    for repo in [&target, &outside] {
+        std::fs::create_dir(repo).expect("create repository directory");
+        let output = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo)
+            .output()
+            .expect("git must be on PATH for this test");
+        assert!(output.status.success(), "{:?}", output.stderr);
+    }
+    std::fs::write(target.join("target.txt"), "target\n").expect("write target");
+    std::fs::write(outside.join("outside.txt"), "outside\n").expect("write outside");
+    let empty_bin = dir.path().join("empty-bin");
+    std::fs::create_dir(&empty_bin).expect("create empty bin");
+
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "tests::diff_hostile_environment_child",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("POLARIS_T13_CHILD_TARGET", &target)
+        .env("GIT_DIR", outside.join(".git"))
+        .env("GIT_WORK_TREE", &outside)
+        .env("PATH", &empty_bin)
+        .output()
+        .expect("child test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
