@@ -19,6 +19,7 @@
 //! The numbers are the correspondence list: they are checked and then dropped,
 //! so they cost the request no tokens.
 
+#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -29,7 +30,7 @@ use crate::budget::count_tokens;
 
 pub const FILE_NAME: &str = "agentsmd-wrap.md";
 const HEADER: &str = "<!-- polaris:wrap source=";
-const MAX_BYTES: u64 = 64 * 1024;
+pub(super) const MAX_BYTES: u64 = 64 * 1024;
 
 /// Text that a compressed rule must not carry. The project's file may be
 /// hostile and a model reads it, so a copy that gained an instruction the
@@ -63,9 +64,20 @@ pub fn project_path(home: &Path, project_root: &Path) -> PathBuf {
         "{:x}",
         Sha256::digest(project_root.as_os_str().as_encoded_bytes())
     );
-    home.join(".polaris/state/wraps")
-        .join(&key[..16])
-        .join(FILE_NAME)
+    #[cfg(unix)]
+    {
+        home.join(".polaris/state/wraps")
+            .join(&key[..16])
+            .join(FILE_NAME)
+    }
+    #[cfg(windows)]
+    {
+        home.join(".polaris")
+            .join("state")
+            .join("wraps")
+            .join(&key[..16])
+            .join(FILE_NAME)
+    }
 }
 
 pub fn digest(section: &str) -> String {
@@ -167,6 +179,7 @@ pub fn check(section: &str, entries: &[Entry]) -> Result<(), String> {
 
 /// The compressed text for `section`, if the file at `path` holds a current,
 /// valid copy of it.
+#[cfg(unix)]
 pub fn lookup(section: &str, path: &Path) -> Option<String> {
     if section.trim().is_empty() {
         return None;
@@ -180,6 +193,7 @@ pub fn lookup(section: &str, path: &Path) -> Option<String> {
 }
 
 /// Replaces the file whole or not at all; the directory is private.
+#[cfg(unix)]
 pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = path
@@ -199,6 +213,33 @@ pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
     std::fs::rename(&temp, path)
+}
+
+#[cfg(windows)]
+pub fn lookup(section: &str, path: &Path) -> Option<String> {
+    if section.trim().is_empty() {
+        return None;
+    }
+    let file = super::windows_cache::read(path).ok()?;
+    let (source, entries) = parse(&file)?;
+    (source == digest(section) && check(section, &entries).is_ok()).then(|| body(&entries))
+}
+
+#[cfg(windows)]
+pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
+    super::windows_cache::write(path, text)
+}
+
+#[cfg(windows)]
+pub fn read_failure(path: &Path) -> std::io::Result<String> {
+    super::windows_cache::read(path)
+}
+
+#[cfg(windows)]
+pub fn clear_failure(path: &Path) -> std::io::Result<()> {
+    // An empty owned marker never suppresses a later compression attempt.
+    // No path-based deletion of a possibly replaced file is needed.
+    super::windows_cache::write(path, "")
 }
 
 #[cfg(test)]
@@ -224,6 +265,7 @@ mod tests {
         ]
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_rendered_copy_is_read_back_and_used() {
         let dir = tempfile::tempdir().unwrap();
@@ -233,6 +275,7 @@ mod tests {
         assert!(got.starts_with("Reply Japanese") && got.lines().count() == 3);
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_edited_section_makes_the_copy_stale_without_any_model_or_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -280,6 +323,7 @@ mod tests {
         assert!(check(SECTION, &big).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_malformed_or_oversized_file_is_ignored() {
         let dir = tempfile::tempdir().unwrap();

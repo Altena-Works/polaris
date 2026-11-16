@@ -174,7 +174,9 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `startup_selection.rs` — Platform-independent startup defaults and explicit selection precedence.
 - `strict_history_tests.rs` — Exercises the CLI history constructor through persisted retrieval and a counting judge.
 - `sync.rs` — M7b-5: the `polaris sync` entry points. Every command works on this
+- `windows_auth.rs` — Credential initialization follows argument validation and retained entry
 - `windows_grants.rs` — Host-owned grant management; no model/provider or authentication refresh.
+- `windows_session.rs` — Windows CLI session recovery and execution leases. File rewind stays closed.
 
 ## `crates/polaris-cli/src/bin`
 
@@ -383,11 +385,16 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 
 - `reference.rs` — The project's AGENTS.md as quoted data, never as part of the system prompt.
 - `refresh.rs` — Request-boundary reads of two owner-selected files. No polling or model paths.
+- `windows_cache.rs` — Fixed-home private cache publication; cache paths are never write authority.
+- `windows_cache_tests.rs` — Native cache mechanics are separate from initialized-auth acceptance.
+- `windows_io.rs` — Retained native reads shared by Windows rules and their bounded cache.
 - `wrap.rs` — A compressed copy of an AGENTS.md always-on section, used in its place.
 
 ## `crates/polaris-core/src/constitution/refresh`
 
 - `tests.rs` — Request-boundary instruction reloads and protected source refusal tests.
+- `windows.rs` — Windows AGENTS scopes, retained by full native directory identity.
+- `windows_tests.rs` — Mechanical native reads use a private fixture snapshot, never production auth.
 
 ## `crates/polaris-core/src/conversation_memory`
 
@@ -1803,6 +1810,7 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `instruction_commands.rs` — Durable next-run instructions in the existing TUI admission family.
 - `lib.rs` — The polaris interactive TUI. Entered by `polaris-cli` when `--prompt`
 - `local_actions.rs` — User-triggered local actions share the project lease and management journal.
+- `management_confirmation.rs` — A management confirmation shared by account and local file actions.
 - `mcp_commands.rs` — MCP controls change next-run admission; they never replace a running runtime.
 - `memory.rs` — Explicitly enabled project memory and pre-compaction archival.
 - `memory_commands.rs` — Explicit host memory commands. Confirmation and results stay in the TUI;
@@ -1828,7 +1836,14 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `time.rs` — A tiny, dependency-free UTC timestamp formatter — just enough to
 - `tool_memory.rs` — Immutable, scoped tool output storage behind the reserved memory read path.
 - `windows_admission_tests.rs` — Windows TUI admission and slash command tests that preserve rejected work and state.
+- `windows_paths.rs` — Native Windows path spelling checks shared by saves and session readers.
 - `windows_read_only.rs` — Provider-free Windows browsing while native mutation owners are unavailable.
+- `windows_terminal_guard_tests.rs` — Windows terminal ownership without acquiring the test runner's console.
+- `windows_workspace.rs` — Windows session writes use the existing project lease, not file rewind.
+
+## `crates/polaris-tui/src/local_actions`
+
+- `windows_file.rs` — Host-owned new-file saves bound to a retained, non-reparse parent.
 
 ## `crates/polaris-tui/src/mcp_commands`
 
@@ -1849,6 +1864,10 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 ## `crates/polaris-tui/src/session_commands`
 
 - `tests.rs` — `/memory configure` saves the remember and history settings without provider requests.
+
+## `crates/polaris-tui/src/sessions`
+
+- `windows.rs` — Bounded, metadata-protected session reads. Never creates or repairs storage.
 
 ## `crates/polaris-tui/src/terminal`
 

@@ -88,8 +88,13 @@ pub async fn ensure(provider: &dyn Provider, refresh: &AgentsRefresh, model: &st
             continue;
         }
         let marker = failed_marker(&path);
+        #[cfg(unix)]
         if std::fs::read_to_string(&marker).is_ok_and(|seen| seen.trim() == wrap::digest(&section))
         {
+            continue;
+        }
+        #[cfg(windows)]
+        if wrap::read_failure(&marker).is_ok_and(|seen| seen.trim() == wrap::digest(&section)) {
             continue;
         }
         match compress(provider, &section).await {
@@ -99,7 +104,10 @@ pub async fn ensure(provider: &dyn Provider, refresh: &AgentsRefresh, model: &st
                         "The {name} AGENTS.md copy could not be saved: {error}"
                     ));
                 }
+                #[cfg(unix)]
                 let _ = std::fs::remove_file(&marker);
+                #[cfg(windows)]
+                let _ = wrap::clear_failure(&marker);
             }
             Err(reason) => {
                 let _ = wrap::write(&marker, &wrap::digest(&section));
@@ -112,7 +120,7 @@ pub async fn ensure(provider: &dyn Provider, refresh: &AgentsRefresh, model: &st
     notes
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use polaris_provider::{CompletionResponse, ProviderError};
@@ -210,5 +218,35 @@ mod tests {
                 .unwrap()
                 .contains("run project checks")
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Canned {
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl Provider for Canned {
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<polaris_provider::CompletionResponse, polaris_provider::ProviderError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(polaris_provider::CompletionResponse { text: if call==0 {"[1] missing rules"} else {"[1] Reply Japanese: all user strings incl narration|progress\n[2] !stage|commit CLAUDE.md|.claude/\n[3] run project checks before done; report cmds"}.into(), ..Default::default() })
+        }
+    }
+    #[tokio::test]
+    async fn windows_agents_wrap_fake_provider_correction_preserves_rule_contract() {
+        let section = "- Reply in Japanese for every string the user sees, including narration between tool calls and progress notes.\n- Never stage or commit CLAUDE.md or files under .claude/ because git add -A reaches them.\n- Run the project checks before you say the work is done, and report the commands you ran.";
+        let provider = Canned {
+            calls: AtomicUsize::new(0),
+        };
+        let entries = compress(&provider, section).await.unwrap();
+        wrap::check(section, &entries).unwrap();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(wrap::rules(section).len(), 3);
     }
 }

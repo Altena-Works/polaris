@@ -28,7 +28,7 @@ use serde::Deserialize;
 mod account;
 #[cfg(any(unix, windows))]
 mod admission;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod agents_wrap;
 mod benchmark_report;
 mod compare;
@@ -2944,6 +2944,44 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
             kind: polaris_provider::attempts::AttemptKind::Completion,
         },
     );
+    // Windows owners must be ready before credential onboarding can open a UI.
+    #[cfg(windows)]
+    let sandbox = match build_sandbox_policy(&cwd, args.sandbox.into()) {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("Cannot build the native Windows sandbox policy: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    #[cfg(windows)]
+    let prepared_windows_helper =
+        match polaris_auth::protection::WindowsPinnedDirectory::open_existing(&project_root)
+            .map_err(|error| error.to_string())
+            .and_then(|root| {
+                polaris_core::windows_helper_host::prepare_current(root, sandbox.mode())
+                    .map_err(|error| error.to_string())
+            }) {
+            Ok(helper) => helper,
+            Err(error) => {
+                eprintln!("Cannot prepare the native Windows helper: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+    #[cfg(windows)]
+    let helper = prepared_windows_helper.helper_path().to_owned();
+    #[cfg(windows)]
+    let agents_refresh = match constitution::AgentsRefresh::from_home(&project_root) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("Cannot prepare the AGENTS.md read source: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    #[cfg(windows)]
+    if let Err(error) = agents_refresh.read_global() {
+        eprintln!("Cannot read the owner's AGENTS.md before onboarding: {error}");
+        return ExitCode::FAILURE;
+    }
     let provider_name = match std::env::var("POLARIS_PROVIDER") {
         Ok(name) => name,
         Err(_) => {
@@ -3018,7 +3056,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
     );
     let tier_weights = prepared_providers.tier_weights.clone();
     // The weight that makes the AGENTS.md copies, taken before `tier_weights` is handed on.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let wrap_maker = tier_weights.get("giant").cloned();
     // `turn-only`: the lightest weight writes its ledger lines;
     // the session's own model never does.
@@ -3114,6 +3152,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
         },
     };
 
+    #[cfg(not(windows))]
     let sandbox = match build_sandbox_policy(&cwd, args.sandbox.into()) {
         Ok(s) => s,
         Err(e) => {
@@ -3184,22 +3223,6 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
     };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let helper = prepared_helper.helper_path().to_owned();
-    #[cfg(windows)]
-    let prepared_windows_helper =
-        match polaris_auth::protection::WindowsPinnedDirectory::open_existing(&project_root)
-            .map_err(|error| error.to_string())
-            .and_then(|root| {
-                polaris_core::windows_helper_host::prepare_current(root, sandbox.mode())
-                    .map_err(|error| error.to_string())
-            }) {
-            Ok(helper) => helper,
-            Err(error) => {
-                eprintln!("Cannot prepare the native Windows helper: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
-    #[cfg(windows)]
-    let helper = prepared_windows_helper.helper_path().to_owned();
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let helper = match polaris_sandbox::stage::staged_helper(&sandbox, &state_dir) {
         Ok(p) => p,
@@ -3217,6 +3240,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
     // fitting because of a file in another directory that the project's
     // own tooling never looks at. Say it once here; `polaris doctor`
     // prints the whole accounting.
+    #[cfg(not(windows))]
     for reach in constitution::reach(&project_root) {
         if reach.dropped > 0 {
             eprintln!(
@@ -3239,6 +3263,24 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
             return ExitCode::FAILURE;
         }
     };
+    #[cfg(windows)]
+    match agents_refresh.reach() {
+        Ok(reached) => {
+            for reach in reached {
+                if reach.dropped > 0 {
+                    eprintln!(
+                        "Warning: {} has {} always-on lines, but only {} reach the model ({} lines truncated; {} tokens delivered). See `polaris doctor` for details.",
+                        reach.path.display(),
+                        reach.delivered + reach.dropped,
+                        reach.delivered,
+                        reach.dropped,
+                        reach.tokens
+                    );
+                }
+            }
+        }
+        Err(error) => eprintln!("AGENTS.md accounting unavailable: {error}"),
+    }
     // Each section is read through its compressed copy when one is current; a
     // changed section gets a new copy now, before the first request.
     #[cfg(unix)]
@@ -3254,12 +3296,22 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
         _ => agents_refresh,
     };
     #[cfg(windows)]
-    let constitution = match polaris_auth::protection::trusted_home() {
-        Ok(home) => constitution::load_from(Some(&home.join(".polaris/AGENTS.md")), &project_root),
-        Err(error) => {
-            eprintln!("Cannot locate the protected instruction home: {error}");
-            return ExitCode::FAILURE;
+    let agents_refresh = if config.agents_wrap {
+        let home = match polaris_auth::protection::trusted_home() {
+            Ok(home) => home,
+            Err(error) => {
+                eprintln!("Cannot locate the protected instruction home: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let refresh = agents_refresh.with_wraps(home);
+        let maker = wrap_maker.unwrap_or_else(|| provider.clone());
+        for note in agents_wrap::ensure(&*maker, &refresh, "giant").await {
+            eprintln!("Note: {note}");
         }
+        refresh
+    } else {
+        agents_refresh
     };
     #[cfg(not(any(unix, windows)))]
     let constitution = constitution::load(&project_root);
@@ -3431,7 +3483,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
 
     // Core owns both initial assembly and bounded request-boundary refresh.
     // TUI retains this capability across turns; children keep their own prompts.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let always_on = match prompt::assemble_always_on("", &environment, &discovered.skills)
         .with_profile(prompt_profile)
         .with_agents_refresh(agents_refresh)
@@ -3442,7 +3494,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
             return ExitCode::FAILURE;
         }
     };
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let always_on = prompt::assemble_always_on(&constitution, &environment, &discovered.skills)
         .with_profile(prompt_profile);
     if let Some(problem) = always_on.project_reference_problem() {
@@ -4794,8 +4846,24 @@ async fn run_doctor() -> ExitCode {
     // share, so "I wrote the rule down" and "the model was told" are two
     // different facts. This prints the second one.
     println!("\nAGENTS.md (always-on):");
+    #[cfg(not(windows))]
     let reached = polaris_core::constitution::reach(&project_root);
-    if reached.is_empty() {
+    #[cfg(windows)]
+    let (reached, accounting_available) =
+        match polaris_core::constitution::AgentsRefresh::from_home(&project_root)
+            .and_then(|source| source.reach())
+        {
+            Ok(reached) => (reached, true),
+            Err(error) => {
+                println!("  accounting unavailable: {error}");
+                (Vec::new(), false)
+            }
+        };
+    #[cfg(windows)]
+    let show_empty = reached.is_empty() && accounting_available;
+    #[cfg(not(windows))]
+    let show_empty = reached.is_empty();
+    if show_empty {
         println!("  no always-on section anywhere. polaris reads only a `## Always on`");
         println!("  heading or a <!-- polaris:always-on --> ... <!-- /polaris:always-on -->");
         println!("  pair; text outside those is never sent. `/init` writes a starting point.");

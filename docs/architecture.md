@@ -159,11 +159,11 @@ processが動く。
 
 呼び出し側 49件。
 
-- `crates/polaris-cli/src/main.rs:2683`
-- `crates/polaris-cli/src/main.rs:2736`
-- `crates/polaris-cli/src/main.rs:2739`
-- `crates/polaris-cli/src/main.rs:4248`
-- `crates/polaris-cli/src/main.rs:4258`
+- `crates/polaris-cli/src/main.rs:2749`
+- `crates/polaris-cli/src/main.rs:2805`
+- `crates/polaris-cli/src/main.rs:2809`
+- `crates/polaris-cli/src/main.rs:4441`
+- `crates/polaris-cli/src/main.rs:4452`
 - `crates/polaris-core/src/desktop_execution.rs:5`
 - `crates/polaris-core/src/environment/native.rs:246`
 - `crates/polaris-core/src/execution_owner.rs:442`
@@ -213,21 +213,23 @@ processが動く。
 
 残留・port占有・回収漏れ。
 
-呼び出し側 37件。
+呼び出し側 42件。
 
 - `crates/polaris-auth/src/accounts/directory.rs:1352`
 - `crates/polaris-auth/src/accounts/directory.rs:1405`
 - `crates/polaris-auth/src/accounts/directory.rs:1416`
 - `crates/polaris-auth/src/git_credentials.rs:857`
 - `crates/polaris-auth/src/login.rs:209`
-- `crates/polaris-cli/src/account.rs:477`
+- `crates/polaris-cli/src/account.rs:492`
 - `crates/polaris-cli/src/decided.rs:112`
-- `crates/polaris-cli/src/main.rs:944`
+- `crates/polaris-cli/src/main.rs:950`
+- `crates/polaris-cli/src/provider_startup.rs:383`
 - `crates/polaris-core/src/computer/macos.rs:45`
 - `crates/polaris-core/src/conversation_memory/strict_history.rs:1124`
 - `crates/polaris-core/src/llama_server.rs:114`
 - `crates/polaris-core/src/managed_runtime.rs:180`
 - `crates/polaris-core/src/managed_runtime.rs:222`
+- `crates/polaris-core/src/management_effect/account_change.rs:335`
 - `crates/polaris-core/src/mcp/setup/launcher.rs:386`
 - `crates/polaris-core/src/mcp/setup/launcher.rs:509`
 - `crates/polaris-core/src/project_git.rs:61`
@@ -250,6 +252,9 @@ processが動く。
 - `crates/polaris-sandbox/src/confine.rs:1014`
 - `crates/polaris-sandbox/src/confine.rs:1052`
 - `crates/polaris-sandbox/src/confine.rs:1088`
+- `crates/polaris-tui/src/account.rs:239`
+- `crates/polaris-tui/src/account.rs:437`
+- `crates/polaris-tui/src/account.rs:583`
 - `crates/polaris-tui/src/clipboard.rs:184`
 - `crates/polaris-tui/src/file_reveal.rs:236`
 
@@ -273,4 +278,4 @@ processが動く。
 - `crates/polaris-core/src/sync/repository.rs:50`
 - `crates/polaris-core/src/sync/repository/c10.rs:1551`
 - `crates/polaris-desktop-service/src/workspace_view.rs:470`
-- `crates/polaris-tui/src/lib.rs:10797`
+- `crates/polaris-tui/src/lib.rs:11018`

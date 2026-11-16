@@ -24,12 +24,18 @@ pub(super) fn reject_legacy_helper(args: &Args) -> Result<(), String> {
 }
 
 pub(super) fn prepare_turn(args: &Args) -> Result<(), String> {
-    prepare_turn_with(args, initialize_native)
+    prepare_turn_with(args, || {
+        verify_entry().map_err(|error| error.to_string())?;
+        // No auth root, provider/onboarding or helper cache may be created
+        // before the actual token and containing-job contract is accepted.
+        polaris_sandbox::windows::host_preflight().map_err(|error| error.to_string())?;
+        initialize_native().map_err(|error| error.to_string())
+    })
 }
 
 fn prepare_turn_with(
     args: &Args,
-    initialize: impl FnOnce() -> Result<(), AuthError>,
+    initialize: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     reject_legacy_helper(args)?;
     if args.command.is_some() {
@@ -47,7 +53,7 @@ fn prepare_turn_with(
             return Err("Invalid saved session ID".into());
         }
     }
-    initialize().map_err(|error| error.to_string())
+    initialize()
 }
 
 pub(super) fn has_legacy_credentials() -> Result<bool, AuthError> {
@@ -105,7 +111,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls, 1);
-        assert!(prepare_turn_with(&args, || Err(AuthError::Protection)).is_err());
+        assert!(prepare_turn_with(&args, || Err(AuthError::Protection.to_string())).is_err());
     }
 
     #[test]

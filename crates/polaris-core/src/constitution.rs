@@ -9,9 +9,16 @@ use crate::budget::count_tokens;
 pub(crate) mod reference;
 #[cfg(unix)]
 mod refresh;
-#[cfg(unix)]
+#[cfg(windows)]
+#[path = "constitution/refresh/windows.rs"]
+mod refresh;
+#[cfg(windows)]
+mod windows_cache;
+#[cfg(windows)]
+mod windows_io;
+#[cfg(any(unix, windows))]
 pub mod wrap;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use refresh::AgentsRefresh;
 
 /// The ceiling on the number of tokens allowed for the constitution block.

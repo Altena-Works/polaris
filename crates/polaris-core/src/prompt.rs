@@ -162,7 +162,7 @@ pub struct AlwaysOn {
     profile: Profile,
     constitution: String,
     environment: String,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     agents_refresh: Option<crate::constitution::AgentsRefresh>,
     // The project's AGENTS.md as a framed quotation, read once when the
     // refresh source is bound and never again, so editing the file mid-session
@@ -202,7 +202,7 @@ impl AlwaysOn {
 
     /// Trusted owner only: bind the original host sources, never a run copy.
     /// No timer is started. Failure on the initial read is not an empty profile.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn with_agents_refresh(
         mut self,
         source: crate::constitution::AgentsRefresh,
@@ -239,7 +239,7 @@ impl AlwaysOn {
     /// Re-read project instructions before a request or a workspace rewind
     /// becomes active. A failed refresh must not reuse the old prompt.
     pub fn system_for_request(&self) -> std::io::Result<String> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(source) = &self.agents_refresh {
             return Ok(build_system(
                 self.profile,
@@ -307,7 +307,7 @@ pub fn assemble_always_on(
         environment: environment.to_owned(),
         project_reference: None,
         project_reference_problem: None,
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         agents_refresh: None,
     }
 }
