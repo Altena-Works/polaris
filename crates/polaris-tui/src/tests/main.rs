@@ -7162,7 +7162,7 @@ fn an_unserved_chat_sends_nothing_gets_its_text_back_and_shows_what_it_needs() {
     assert!(paused);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn a_refused_instruction_returns_to_the_head_of_its_queue_and_the_loop_stops_dispatching_it() {
     let mut queued = VecDeque::from(["first".to_string(), "second".to_string()]);

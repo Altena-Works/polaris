@@ -253,7 +253,7 @@ pub fn copy_last_reply_with(
 /// the in-flight turn there, so it captures the pre-turn reply text once,
 /// up front, and passes it here on every `Ctrl+O` instead of re-reading
 /// `session`.
-#[cfg(any(test, not(unix)))]
+#[cfg(any(test, not(any(unix, windows))))]
 pub fn copy_text_with(
     text: Option<&str>,
     copy_fn: impl FnOnce(&str) -> Result<(), String>,

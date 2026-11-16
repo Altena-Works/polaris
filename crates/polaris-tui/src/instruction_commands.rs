@@ -452,7 +452,7 @@ pub fn apply(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use polaris_core::{conversation_state::HistoryMode, rewind_workspace::WorkspaceOwner};

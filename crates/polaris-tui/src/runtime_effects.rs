@@ -113,7 +113,7 @@ impl<A: Approver> Approver for JournalledApprover<'_, A> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::approver::{KeyReader, TuiApprover};

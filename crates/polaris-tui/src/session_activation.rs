@@ -349,7 +349,7 @@ impl MemoryActivation {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) fn tool_memory_enabled(&self) -> bool {
         self.tool_mode.is_some()
     }

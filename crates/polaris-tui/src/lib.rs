@@ -31,7 +31,7 @@ mod windows_read_only;
 mod windows_workspace;
 #[cfg(windows)]
 pub use windows_read_only::run_windows_read_only;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod instruction_commands;
 #[cfg(any(unix, windows))]
 mod local_actions;
@@ -50,9 +50,9 @@ mod private_state;
 mod resume_effect;
 #[cfg(any(unix, windows))]
 mod role_commands;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod runtime_commands;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod runtime_effects;
 mod session_activation;
 #[cfg(unix)]
@@ -1165,7 +1165,12 @@ fn ensure_private_directory(path: &Path) -> Result<PathBuf, String> {
     fs::canonicalize(path).map_err(|error| error.to_string())
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+fn ensure_private_directory(path: &Path) -> Result<PathBuf, String> {
+    windows_workspace::ensure_private_directory(path)
+}
+
+#[cfg(any(unix, windows))]
 fn open_tui_admission_owner(
     state_dir: &Path,
     current: &polaris_core::session_manager::SessionId,
@@ -1181,7 +1186,7 @@ fn open_tui_admission_owner(
         .map_err(|error| error.to_string())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn open_tui_admission_owner(
     _state_dir: &Path,
     _current: &polaris_core::session_manager::SessionId,
@@ -2664,7 +2669,7 @@ fn restore_rejected_new_submission(
 
 /// The loop takes the next admitted instruction, unless the queue is stopped or
 /// one is already being dispatched.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn next_instruction<T>(active: &mut Option<T>, queued: &mut VecDeque<T>, paused: bool) {
     if active.is_none() && !paused {
         *active = queued.pop_front();
@@ -2675,7 +2680,7 @@ fn next_instruction<T>(active: &mut Option<T>, queued: &mut VecDeque<T>, paused:
 /// back to the head of its queue, which stops, so the loop neither sends it nor
 /// takes it again until the person resumes the queue. It is not queued input:
 /// its text stays in the instruction. False when no instruction was dispatched.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn hold_back<T>(active: &mut Option<T>, queued: &mut VecDeque<T>, paused: &mut bool) -> bool {
     let Some(instruction) = active.take() else {
         return false;
@@ -3654,9 +3659,9 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
     // through the ordinary input path after that turn finishes; the in-flight
     // turn is never mutated concurrently.
     let mut queued_inputs = VecDeque::new();
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut queued_instructions = VecDeque::<instruction_commands::QueuedInstructionV1>::new();
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut active_instruction: Option<instruction_commands::QueuedInstructionV1> = None;
     // A local copy, not `args.approval_policy` directly — `/permissions`
     // needs to be able to change it for the rest of the session, and
@@ -3973,17 +3978,17 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         // since queueing it, then restore that draft before the queued item
         // begins its turn.
         let mut draft_after_queued_dispatch = None;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         next_instruction(
             &mut active_instruction,
             &mut queued_instructions,
             queued_inputs_paused,
         );
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let instruction_text = active_instruction
             .as_ref()
             .map(|item| item.text().to_owned());
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let instruction_text: Option<String> = None;
         let dispatching_queued_input = if let Some(queued) = instruction_text {
             draft_after_queued_dispatch = Some((std::mem::take(&mut input_buffer), input_cursor));
@@ -4057,11 +4062,11 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         );
         // Recomputed every draw from the live buffer, so the popup tracks
         // each keystroke — not just the moment `/` was first typed.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let has_pending_inputs = !queued_inputs.is_empty()
             || !queued_instructions.is_empty()
             || active_instruction.is_some();
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let has_pending_inputs = !queued_inputs.is_empty();
         let suggestions =
             slash_suggestions(&input_buffer, &input_history, dispatching_queued_input);
@@ -4967,7 +4972,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                             ) {
                                 SlashOutcome::Continue => continue,
                                 SlashOutcome::Quit => {
-                                    #[cfg(unix)]
+                                    #[cfg(any(unix, windows))]
                                     if !queued_instructions.is_empty()
                                         || active_instruction.is_some()
                                     {
@@ -5186,13 +5191,13 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
             // intercepted, so this covers `/unknown-name` (no matches,
             // popup was empty) and plain text.
             let parsed_action = {
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 if active_instruction.is_some() {
                     None
                 } else {
                     slash::parse(&typed)
                 }
-                #[cfg(not(unix))]
+                #[cfg(not(any(unix, windows)))]
                 slash::parse(&typed)
             };
             #[cfg(unix)]
@@ -5651,7 +5656,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                     ) {
                         SlashOutcome::Continue => continue,
                         SlashOutcome::Quit => {
-                            #[cfg(unix)]
+                            #[cfg(any(unix, windows))]
                             if !queued_instructions.is_empty() || active_instruction.is_some() {
                                 status = Status::Notice(
                                     "Process or cancel admitted instructions before exiting".into(),
@@ -5729,7 +5734,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         #[cfg(not(any(unix, windows)))]
         let (refusal, held_with) = (unserved_binding.clone(), None);
         if let Some(message) = refusal {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             if hold_back(
                 &mut active_instruction,
                 &mut queued_instructions,
@@ -5844,8 +5849,9 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         #[cfg(not(unix))]
         let rewind_pre_manifest_id: Option<String> = None;
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let _project_activity = {
+            #[cfg(unix)]
             let acquired = match rewind_workspace.as_ref() {
                 Some(owner) => owner
                     .try_activity_quiescent()
@@ -5856,9 +5862,25 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                         .map_err(|error| error.to_string())
                 }
             };
+            #[cfg(windows)]
+            let acquired = rewind_workspace
+                .as_ref()
+                .ok_or_else(|| "No Windows project activity owner".to_owned())
+                .and_then(|owner| owner.try_activity().map_err(|error| error.to_string()));
             match acquired {
                 Ok(lease) => std::sync::Arc::new(lease),
                 Err(error) => {
+                    #[cfg(windows)]
+                    if hold_back(
+                        &mut active_instruction,
+                        &mut queued_instructions,
+                        &mut queued_inputs_paused,
+                    ) {
+                        status = Status::Error(format!(
+                            "Cannot start this input because the workspace is in use: {error}"
+                        ));
+                        continue;
+                    }
                     if dispatching_queued_input {
                         queued_inputs.push_front(text);
                         queued_inputs_paused = true;
@@ -5874,13 +5896,25 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
             }
         };
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         match polaris_core::sync::composite::C10CompositeBlockerV1::inspect_with_activity(
             &polaris_core::project::resolve_root(&args.cwd),
             &args.state_dir,
             &_project_activity,
         ) {
             Ok(Some(effect)) => {
+                #[cfg(windows)]
+                if hold_back(
+                    &mut active_instruction,
+                    &mut queued_instructions,
+                    &mut queued_inputs_paused,
+                ) {
+                    status = Status::Error(format!(
+                        "Unresolved management operation {} ({}). New input cannot start before recovery",
+                        effect.request.operation_id, effect.request.inventory
+                    ));
+                    continue;
+                }
                 if dispatching_queued_input {
                     queued_inputs.push_front(text);
                     queued_inputs_paused = true;
@@ -5896,6 +5930,16 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
             }
             Ok(None) => {}
             Err(error) => {
+                #[cfg(windows)]
+                if hold_back(
+                    &mut active_instruction,
+                    &mut queued_instructions,
+                    &mut queued_inputs_paused,
+                ) {
+                    status =
+                        Status::Error(format!("Cannot verify management operation state: {error}"));
+                    continue;
+                }
                 if dispatching_queued_input {
                     queued_inputs.push_front(text);
                     queued_inputs_paused = true;
@@ -6008,7 +6052,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         let mut tui_admission = None;
         let mut selected_mcp_runtime = None;
         let mut rewind_boundary: Option<polaris_core::conversation_state::RewindBoundaryV1> = None;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(instruction) = active_instruction.take() {
             let prepared = (|| -> Result<TuiAdmissionTurn, String> {
                 session
@@ -6491,7 +6535,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                 continue 'outer;
             }
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let runtime_generation = match session
             .persistence
             .as_ref()
@@ -6507,9 +6551,9 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                 continue 'outer;
             }
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let runtime_error = RefCell::new(None);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let mut interruption_effect = None;
         if let Some(active) = tui_admission.as_ref() {
             conversation_view.push_history_line(render::HistoryLine {
@@ -6520,7 +6564,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                 shaded: true,
             });
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let runtime_persistence = session.persistence.clone();
         #[cfg(any(unix, windows))]
         let child_provider = {
@@ -6571,7 +6615,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                 terminal: &terminal,
                 reader: &mut key_reader,
             };
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             let mut approver = runtime_effects::JournalledApprover {
                 inner: approver,
                 context: runtime_commands::RuntimeMutationContext {
@@ -6583,7 +6627,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                 },
                 error: &runtime_error,
             };
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             let mut approver = approver;
             let mut ctx = ToolContext {
                 sandbox: &args.sandbox,
@@ -6616,7 +6660,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
             // before that borrow starts, as the reply from *before* this
             // turn (there can't be a newer one yet; the turn hasn't
             // produced a reply until it finishes).
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             let reply_before_this_turn =
                 clipboard::last_agent_message_text(&session).map(str::to_string);
             //
@@ -6753,7 +6797,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                         {
                             file_input::normalize_tail(&mut input_buffer, &mut input_cursor);
                         }
-                        #[cfg(unix)]
+                        #[cfg(any(unix, windows))]
                         if runtime_error.borrow().is_some(){break TurnOutcome::Fatal;}
                         if mid_turn_notice_until.is_some_and(|until| Instant::now() < until) {
                             // Leave `status` as the Ctrl+O confirmation —
@@ -6870,7 +6914,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                                 match key.code {
                                     KeyCode::Esc => {
                                         if inflight_escape_interrupts(&mut interrupt_gesture, Instant::now(), &mut status, &mut mid_turn_notice_until) {
-                                            #[cfg(unix)]
+                                            #[cfg(any(unix, windows))]
                                             {
                                                 let context = runtime_commands::RuntimeMutationContext {effects:&management_effects,lease:&_project_activity,session_id:&durable_session_id,generation:runtime_generation,accepted:true};
                                                 match runtime_effects::begin(&context,"D23",durable_session_id.as_bytes()) {
@@ -6890,9 +6934,9 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                                             conversation_view.scroll_offset.saturating_sub(1);
                                     }
                                     KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                        #[cfg(unix)]
+                                        #[cfg(any(unix, windows))]
                                         { status = Status::Notice("After execution finishes, confirm copying with Ctrl+O".into()); }
-                                        #[cfg(not(unix))]
+                                        #[cfg(not(any(unix, windows)))]
                                         {
                                             status = match require_action_owner(&slash::Action::Copy) {
                                                 Ok(()) => Status::Notice(clipboard::copy_text_with(reply_before_this_turn.as_deref(), clipboard::copy_to_clipboard)),
@@ -6954,7 +6998,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                                     ) {
                                         InflightInputAction::Continue => { selected_suggestion = 0; }
                                         InflightInputAction::Queued => {
-                                            #[cfg(unix)]
+                                            #[cfg(any(unix, windows))]
                                             if queued_inputs.back().is_some_and(|text|!text.starts_with('/')) && runtime_persistence.is_some() {
                                                 let text=queued_inputs.pop_back().expect("queued input");
                                                 let result=(||->Result<String,String>{
@@ -6966,7 +7010,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                                             } else {
                                                 status=Status::Notice(format!("queued local command ({})",queued_inputs.len()));
                                             }
-                                            #[cfg(not(unix))]
+                                            #[cfg(not(any(unix, windows)))]
                                             {status = Status::Notice(format!("queued input ({})",queued_inputs.len()));}
                                             mid_turn_notice_until = Some(
                                                 Instant::now() + MID_TURN_NOTICE_DURATION,
@@ -7096,9 +7140,9 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                                         );
                                         let text = selection::extract_text(&wrapped, sel);
                                         if !text.is_empty() {
-                                            #[cfg(unix)]
+                                            #[cfg(any(unix, windows))]
                                             { status = Status::Notice("Confirm copying the selected range after execution finishes".into()); }
-                                            #[cfg(not(unix))]
+                                            #[cfg(not(any(unix, windows)))]
                                             { status = Status::Notice(apply_selection_copy(&text, clipboard::copy_to_clipboard)); }
                                             mid_turn_notice_until = Some(
                                                 Instant::now() + MID_TURN_NOTICE_DURATION,
@@ -7224,7 +7268,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
             .err();
         #[cfg(target_os = "linux")]
         let shutdown_reason = shutdown_reason.or_else(signal::pending_linux_process_shutdown);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(error) = runtime_error.borrow_mut().take() {
             control_cleanup_error = Some(format!(
                 "Failed to save execution management state: {error}"
@@ -7267,7 +7311,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         if control_cleanup_error.is_none() {
             control_cleanup_error = mcp_cleanup_error;
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             if let Some(error) = runtime_error.into_inner() {
                 control_cleanup_error = Some(format!(
@@ -7383,7 +7427,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         );
         #[cfg(all(unix, not(target_os = "linux")))]
         let rewind_turn_completed = turn_completed;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         drop(_project_activity);
         #[cfg(unix)]
         if let Some(boundary) = rewind_boundary {
@@ -10376,7 +10420,7 @@ fn reveal_history_file(
 /// `Session` — the caller already has it from `selection::extract_text`, and
 /// is expected to only call this when `text` is non-empty (an empty/zero-
 /// width selection copies nothing and shows no notice at all).
-#[cfg(any(test, not(unix)))]
+#[cfg(any(test, not(any(unix, windows))))]
 fn apply_selection_copy(text: &str, copy_fn: impl FnOnce(&str) -> Result<(), String>) -> String {
     match copy_fn(text) {
         Ok(()) => "copied selection to the clipboard".to_string(),
