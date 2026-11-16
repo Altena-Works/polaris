@@ -385,7 +385,8 @@ static CURRENT: OnceLock<Arc<Owner>> = OnceLock::new();
 /// Install from the actual OS home after host entry admission, before any
 /// credential access. The verifier must be the retained host entry owner's
 /// check, never a value obtained from argv, environment or model output.
-/// The CLI intentionally does not call this until the M2/native gates pass.
+/// The CLI calls this only for admitted credential commands, after validating
+/// arguments; static and unsupported commands do not initialize storage.
 pub fn initialize(verify_entry: fn() -> Result<(), AuthError>) -> Result<(), AuthError> {
     if let Some(owner) = CURRENT.get() {
         return owner.verify();

@@ -43,6 +43,8 @@ mod setting;
 mod spare;
 mod startup_selection;
 #[cfg(windows)]
+mod windows_auth;
+#[cfg(windows)]
 mod windows_grants;
 use startup_selection::{default_provider_name, selected_effort, selected_model};
 #[cfg(test)]
@@ -2580,6 +2582,11 @@ async fn main_with_args(mut args: Args) -> ExitCode {
     }
     if let Err(error) = args.validate_tool_memory() {
         eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
+    #[cfg(windows)]
+    if let Err(error) = windows_auth::prepare(args.command.as_ref()) {
+        eprintln!("Cannot initialize protected authentication storage: {error}");
         return ExitCode::FAILURE;
     }
     #[cfg(not(windows))]

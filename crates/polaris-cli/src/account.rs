@@ -79,10 +79,6 @@ enum Command {
 }
 
 pub async fn run(args: Args) -> ExitCode {
-    if cfg!(windows) {
-        eprintln!("Protected account storage is unavailable on Windows. No changes were made.");
-        return ExitCode::FAILURE;
-    }
     let result = match args.command {
         Command::List => list(),
         Command::Login { label } => login(label).await,
@@ -102,17 +98,27 @@ pub async fn run(args: Args) -> ExitCode {
     }
 }
 
-/// accountsを読む前にこのprocessのhomeを固定する。固定できない環境では登録も
-/// 作れないため、単一認証のままとして扱う。
-fn trusted_home() -> Option<std::path::PathBuf> {
-    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
-    polaris_auth::protection::use_trusted_home(&home)
-        .is_ok()
-        .then_some(home)
+/// Windowsではentryに結び付いたownerのhomeだけを使い、検証失敗を単一認証へ
+/// フォールバックさせない。Unixのhome判定は従来どおり。
+#[cfg(windows)]
+fn trusted_home() -> Result<Option<std::path::PathBuf>, String> {
+    polaris_auth::protection::trusted_home()
+        .map(Some)
+        .map_err(|_| "Cannot verify the protected account home.".into())
+}
+
+#[cfg(not(windows))]
+fn trusted_home() -> Result<Option<std::path::PathBuf>, String> {
+    Ok((|| {
+        let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+        polaris_auth::protection::use_trusted_home(&home)
+            .is_ok()
+            .then_some(home)
+    })())
 }
 
 fn owner() -> Result<Arc<AccountOwner>, String> {
-    if trusted_home().is_none() {
+    if trusted_home()?.is_none() {
         return Err("Cannot manage accounts because HOME could not be determined.".into());
     }
     AccountOwner::open(ISSUER).map_err(|error| format!("Cannot open accounts: {error}"))
@@ -120,7 +126,7 @@ fn owner() -> Result<Arc<AccountOwner>, String> {
 
 /// 登録が1件でもあるときだけ所有者を返す。
 fn registered_owner() -> Result<Option<Arc<AccountOwner>>, String> {
-    if trusted_home().is_none() {
+    if trusted_home()?.is_none() {
         return Ok(None);
     }
     AccountOwner::open_if_registered(ISSUER)
@@ -343,6 +349,15 @@ pub fn bind(model: &str, explicit: Option<&str>) -> Result<(), String> {
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_account_missing_owner_does_not_fall_back_to_legacy() {
+        assert!(trusted_home().is_err());
+        assert!(owner().is_err());
+        assert!(registered_owner().is_err());
+        assert!(startup().is_err());
+    }
 
     #[test]
     fn only_disconnected_registrations_reenter_login() {
