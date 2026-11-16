@@ -46,7 +46,7 @@ pub mod persist;
 mod private_state;
 #[cfg(target_os = "linux")]
 mod resume_effect;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod role_commands;
 #[cfg(unix)]
 mod runtime_commands;
@@ -3799,7 +3799,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
     #[cfg(any(unix, windows))]
     let mut keep_binding = false;
     // Conversations already told that a saved role binding no longer resolves.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut role_notices = role_commands::StoppedNotices::default();
     let mut tool_memory_path: Option<PathBuf> = None;
     #[cfg(target_os = "macos")]
@@ -4735,7 +4735,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                         }
                         slash::Action::New => {
                             let previous_session_path = session_path.clone();
-                            #[cfg(unix)]
+                            #[cfg(any(unix, windows))]
                             let switched = handle_managed_new_session(
                                 &args.sessions_dir,
                                 &args.state_dir,
@@ -4748,7 +4748,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                                 &mut status,
                                 &mut local_lines,
                             );
-                            #[cfg(not(unix))]
+                            #[cfg(not(any(unix, windows)))]
                             let switched = handle_new_session(
                                 &args.sessions_dir,
                                 &mut session,
@@ -4794,7 +4794,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                         }
                         slash::Action::Fork => {
                             let previous_session_path = session_path.clone();
-                            #[cfg(unix)]
+                            #[cfg(any(unix, windows))]
                             handle_managed_fork(
                                 &args.sessions_dir,
                                 &cwd_display,
@@ -4807,7 +4807,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                                 &mut session_started_at_millis,
                                 &mut status,
                             );
-                            #[cfg(not(unix))]
+                            #[cfg(not(any(unix, windows)))]
                             handle_fork(
                                 &args.sessions_dir,
                                 &cwd_display,
@@ -4817,7 +4817,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                                 &mut session_started_at_millis,
                                 &mut status,
                             );
-                            #[cfg(unix)]
+                            #[cfg(any(unix, windows))]
                             {
                                 keep_binding = true;
                             }
@@ -5419,7 +5419,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                 }
                 Some(slash::Action::New) => {
                     let previous_session_path = session_path.clone();
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     let switched = handle_managed_new_session(
                         &args.sessions_dir,
                         &args.state_dir,
@@ -5432,7 +5432,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                         &mut status,
                         &mut local_lines,
                     );
-                    #[cfg(not(unix))]
+                    #[cfg(not(any(unix, windows)))]
                     let switched = handle_new_session(
                         &args.sessions_dir,
                         &mut session,
@@ -5478,7 +5478,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                 }
                 Some(slash::Action::Fork) => {
                     let previous_session_path = session_path.clone();
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     handle_managed_fork(
                         &args.sessions_dir,
                         &cwd_display,
@@ -5491,7 +5491,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                         &mut session_started_at_millis,
                         &mut status,
                     );
-                    #[cfg(not(unix))]
+                    #[cfg(not(any(unix, windows)))]
                     handle_fork(
                         &args.sessions_dir,
                         &cwd_display,
@@ -5501,7 +5501,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                         &mut session_started_at_millis,
                         &mut status,
                     );
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     {
                         keep_binding = true;
                     }
@@ -6520,7 +6520,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         }
         #[cfg(unix)]
         let runtime_persistence = session.persistence.clone();
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let child_provider = {
             // A binding that no longer resolves stops delegation for the run
             // instead of ending the TUI; the person is told once per chat.
@@ -6540,7 +6540,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
             }
             provider
         };
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let child_provider = args.provider.clone();
         #[cfg(target_os = "macos")]
         let _environment_turn = {
@@ -9708,7 +9708,7 @@ async fn handle_resume<B: ratatui::backend::Backend, R: approver::KeyReader>(
 /// file) without touching the one being left — unlike the old
 /// single-session-per-project model, it stays on disk and shows up in a
 /// later `/resume`.
-#[cfg(any(test, not(unix)))]
+#[cfg(any(test, not(any(unix, windows))))]
 fn handle_new_session(
     sessions_dir: &std::path::Path,
     session: &mut polaris_core::session::Session,
@@ -9816,7 +9816,7 @@ fn handle_new_session_with(
 /// only starts existing on disk lazily at the first new message) — a
 /// fork with no messages yet added since forking would otherwise vanish
 /// from `/resume`'s list, which defeats the point of forking one.
-#[cfg(any(test, not(unix)))]
+#[cfg(any(test, not(any(unix, windows))))]
 fn handle_fork(
     sessions_dir: &std::path::Path,
     cwd_display: &str,
@@ -9979,12 +9979,12 @@ fn handle_fork_with(
     *session_started_at_millis = started;
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(clippy::too_many_arguments)]
 fn handle_managed_new_session(
     sessions_dir: &Path,
     state_dir: &Path,
-    owner: &polaris_core::rewind_workspace::WorkspaceOwner,
+    owner: &draft::WorkspaceOwner,
     effects: &polaris_core::management_effect::ManagementEffectStoreV1,
     session: &mut polaris_core::session::Session,
     session_path: &mut PathBuf,
@@ -10034,13 +10034,13 @@ fn handle_managed_new_session(
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(clippy::too_many_arguments)]
 fn handle_managed_fork(
     sessions_dir: &Path,
     cwd_display: &str,
     state_dir: &Path,
-    owner: &polaris_core::rewind_workspace::WorkspaceOwner,
+    owner: &draft::WorkspaceOwner,
     effects: &polaris_core::management_effect::ManagementEffectStoreV1,
     session: &mut polaris_core::session::Session,
     session_path: &mut PathBuf,
