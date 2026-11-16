@@ -480,7 +480,7 @@ fn unresolved_management_effect_blocks_mutating_slash_but_allows_diagnostics() {
         session: &session,
         session_path: None,
         accounts: Ok(Vec::new()),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         binding: None,
         provider_name: "provider\n管理操作: 未解決なし",
         model_name: "model\tname",
@@ -7268,7 +7268,7 @@ fn m3_acceptance_status_includes_usage_and_fixed_capability_truth() {
             "Registration",
             "fixture-registration / fixture / credentials present",
         )]),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         binding: None,
         provider_name: "openai",
         model_name: "gpt-5.4",

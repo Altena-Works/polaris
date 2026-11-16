@@ -5,7 +5,7 @@ pub(super) struct StatusSnapshot<'a> {
     pub(super) session: &'a polaris_core::session::Session,
     pub(super) session_path: Option<&'a Path>,
     pub(super) accounts: Result<Vec<ratatui::text::Line<'static>>, String>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) binding: Option<&'a dyn account::BindingControl>,
     pub(super) provider_name: &'a str,
     pub(super) model_name: &'a str,
@@ -65,7 +65,7 @@ pub(super) fn status_lines(snapshot: StatusSnapshot<'_>) -> Vec<ratatui::text::L
         session,
         session_path,
         accounts,
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         binding,
         provider_name,
         model_name,
@@ -124,7 +124,7 @@ pub(super) fn status_lines(snapshot: StatusSnapshot<'_>) -> Vec<ratatui::text::L
         &project_root.display().to_string(),
     ));
     status_section(&mut lines, "Account");
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     lines.push(status_row(
         "Active registration",
         &binding

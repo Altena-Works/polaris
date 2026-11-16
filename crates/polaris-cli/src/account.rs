@@ -20,7 +20,7 @@ pub struct Binding {
     current: std::sync::RwLock<Option<BoundTokenSource>>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl polaris_tui::account::BindingControl for Binding {
     fn current(&self) -> Option<(String, u64)> {
         self.current
@@ -44,7 +44,7 @@ impl polaris_tui::account::BindingControl for Binding {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn binding_control() -> Option<Arc<dyn polaris_tui::account::BindingControl>> {
     BOUND
         .get()

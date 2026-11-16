@@ -1,11 +1,8 @@
 //! Account commands never put OAuth codes or token values into TUI history.
-use crate::{approver::KeyReader, render};
-use polaris_core::{
-    management_effect::{
-        ManagementEffectStoreV1,
-        account_change::{AccountChangeOwnerV1, AccountChangeV1},
-    },
-    rewind_workspace::WorkspaceOwner,
+use crate::{approver::KeyReader, draft::WorkspaceOwner, render};
+use polaris_core::management_effect::{
+    ManagementEffectStoreV1,
+    account_change::{AccountChangeOwnerV1, AccountChangeV1},
 };
 use ratatui::{Terminal, backend::Backend, text::Line};
 use std::{cell::RefCell, sync::Arc};
@@ -71,9 +68,15 @@ pub(crate) async fn handle<B: Backend, R: KeyReader>(
         let id = binding.bind(extra)?;
         return Ok(vec![Line::from(format!("Active account switched: {id}"))]);
     }
-    let home = std::env::var_os("HOME").ok_or("Cannot determine HOME")?;
-    polaris_auth::protection::use_trusted_home(std::path::Path::new(&home))
-        .map_err(|_| "Cannot verify authentication storage")?;
+    #[cfg(unix)]
+    {
+        let home = std::env::var_os("HOME").ok_or("Cannot determine HOME")?;
+        polaris_auth::protection::use_trusted_home(std::path::Path::new(&home))
+            .map_err(|_| "Cannot verify authentication storage")?;
+    }
+    #[cfg(windows)]
+    polaris_auth::protection::trusted_home()
+        .map_err(|_| "Cannot verify the protected authentication owner")?;
     let auth = polaris_auth::accounts::owner::AccountOwner::open(polaris_auth::ISSUER)
         .map_err(|_| "Cannot open accounts")?;
     let owner = AccountChangeOwnerV1 {
@@ -218,7 +221,7 @@ where
     })])
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::auth_browser::browser_cancel_with;

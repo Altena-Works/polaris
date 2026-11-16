@@ -4,9 +4,13 @@ use crate::Command;
 use polaris_auth::AuthError;
 
 pub(super) fn prepare(command: Option<&Command>) -> Result<(), AuthError> {
-    prepare_with(command, || {
-        polaris_auth::windows_store::initialize(verify_entry)
-    })
+    prepare_with(command, initialize_native)
+}
+
+/// Native startup calls after argument checks and entry admission, before
+/// protected continuation reads or credentials. Provider setup revalidates it.
+pub(super) fn initialize_native() -> Result<(), AuthError> {
+    polaris_auth::windows_store::initialize(verify_entry)
 }
 
 fn verify_entry() -> Result<(), AuthError> {

@@ -4,7 +4,7 @@
 //! revisions and closed enums.  Prompts, secrets, filesystem paths and free
 //! form result text have no field in this contract.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod account_change;
 #[cfg(unix)]
 pub mod mcp_change;

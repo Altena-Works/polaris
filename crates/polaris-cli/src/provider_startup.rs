@@ -88,6 +88,11 @@ pub(super) async fn prepare(
     attempt_ledger: polaris_provider::attempts::AttemptLedger,
     mut provider_name: String,
 ) -> Result<PreparedProviders, ExitCode> {
+    #[cfg(windows)]
+    crate::windows_auth::initialize_native().map_err(|error| {
+        eprintln!("Cannot initialize protected authentication storage: {error}");
+        ExitCode::FAILURE
+    })?;
     let model_name: String;
     let mut llama_server = None;
     let mut reload_decision = false;
@@ -363,4 +368,59 @@ pub(super) async fn prepare(
         reload_decision,
         _llama_server: llama_server,
     })
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use clap::Parser;
+    use std::{os::windows::process::CommandExt, process::Command};
+
+    #[tokio::test]
+    async fn windows_provider_startup_requires_entry_even_with_complete_synthetic_key() {
+        const CHILD: &str = "POLARIS_M6_PROVIDER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "provider_startup::windows_tests::windows_provider_startup_requires_entry_even_with_complete_synthetic_key", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env("POLARIS_API_KEY", "synthetic-not-for-network")
+                .env("POLARIS_BASE_URL", "http://127.0.0.1:9/v1")
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        // Complete synthetic inputs make provider construction possible; an
+        // absent host entry must still refuse before credential/provider I/O.
+        assert!(
+            OpenAiProvider::new(
+                "http://127.0.0.1:9/v1".into(),
+                "synthetic-not-for-network".into(),
+                "fixture-model".into()
+            )
+            .is_ok()
+        );
+        let args = Args::try_parse_from(["polaris", "--prompt", "fixture input"]).unwrap();
+        let fixture = std::env::var_os("POLARIS_WINDOWS_STORAGE_TEST_ROOT")
+            .expect("Use a dedicated Windows fixture root");
+        let result = prepare(
+            &args,
+            &polaris_core::config::Config::default(),
+            Path::new(&fixture),
+            "fixture-model".into(),
+            None,
+            polaris_provider::attempts::AttemptLedger::with_context(Default::default()),
+            "openai".into(),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "Provider startup needs a retained entry owner"
+        );
+    }
 }

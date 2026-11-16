@@ -1,7 +1,7 @@
 //! The polaris interactive TUI. Entered by `polaris-cli` when `--prompt`
 //! is omitted.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod account;
 pub mod approver;
 mod auth_browser;
@@ -504,7 +504,7 @@ fn active_saved_session_id(
 /// same way the one-shot path builds it. `polaris-tui` never constructs a
 /// provider or a sandbox policy itself.
 pub struct RunArgs<'a> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub account_binding: Option<Arc<dyn account::BindingControl>>,
     /// Shared rather than borrowed: `agent::run` needs both a `&dyn
     /// Provider` for the root's own turns and an owned handle it can hand
@@ -4608,7 +4608,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                             }
                             continue;
                         }
-                        #[cfg(unix)]
+                        #[cfg(any(unix, windows))]
                         slash::Action::Account(_) | slash::Action::Logout => {
                             let request = match &action {
                                 slash::Action::Account(request) => request.as_str(),
@@ -4650,7 +4650,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                                 session: &session,
                                 session_path: Some(&session_path),
                                 accounts: account_list_lines(),
-                                #[cfg(unix)]
+                                #[cfg(any(unix, windows))]
                                 binding: args.account_binding.as_deref(),
                                 provider_name: &provider_name,
                                 model_name: &model_name,
@@ -5273,7 +5273,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                     }
                     continue;
                 }
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 Some(slash::Action::Account(_)) | Some(slash::Action::Logout) => {
                     let request = match parsed_action.as_ref().expect("matched action") {
                         slash::Action::Account(request) => request.as_str(),
@@ -5314,7 +5314,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                         session: &session,
                         session_path: Some(&session_path),
                         accounts: account_list_lines(),
-                        #[cfg(unix)]
+                        #[cfg(any(unix, windows))]
                         binding: args.account_binding.as_deref(),
                         provider_name: &provider_name,
                         model_name: &model_name,
@@ -10513,9 +10513,14 @@ fn account_list_lines() -> Result<Vec<ratatui::text::Line<'static>>, String> {
     let snapshot = match AccountStore::read_only_snapshot() {
         Ok(snapshot) => snapshot,
         Err(polaris_auth::AuthError::ReadOnly) => {
-            let saved = polaris_auth::store::default_path()
+            let path = polaris_auth::store::default_path()
+                .map_err(|_| "Authentication storage is unverified")?;
+            #[cfg(not(windows))]
+            let saved = path.is_file();
+            #[cfg(windows)]
+            let saved = polaris_auth::store::credential_identity(&path)
                 .map_err(|_| "Authentication storage is unverified")?
-                .is_file();
+                .is_some();
             return Ok(vec![status_row(
                 "Stored authentication",
                 if saved {

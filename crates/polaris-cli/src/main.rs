@@ -37,7 +37,6 @@ mod env;
 mod handoff;
 mod mcp;
 mod memory;
-#[cfg(not(windows))]
 mod provider_startup;
 mod setting;
 mod spare;
@@ -4191,7 +4190,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
         }
         None => {
             polaris_tui::run(polaris_tui::RunArgs {
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 account_binding: if provider_name == "codex" {
                     account::binding_control()
                 } else {

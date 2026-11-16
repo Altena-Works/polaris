@@ -323,7 +323,7 @@ impl AccountChangeOwnerV1<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
