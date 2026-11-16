@@ -27,6 +27,8 @@ mod windows_admission_tests;
 mod windows_paths;
 #[cfg(windows)]
 mod windows_read_only;
+#[cfg(all(test, windows))]
+mod windows_terminal_guard_tests;
 #[cfg(windows)]
 mod windows_workspace;
 #[cfg(windows)]
@@ -269,6 +271,33 @@ struct LinuxTerminalGuard {
 
 #[cfg(any(target_os = "linux", windows))]
 impl LinuxTerminalGuard {
+    #[cfg(windows)]
+    fn enter() -> Result<(Self, crate::terminal::DefaultTerminal), String> {
+        let (mut guard, terminal) = enter_terminal_with(
+            |step| match step {
+                LinuxTerminalStep::Alternate => ratatui::crossterm::execute!(
+                    std::io::stdout(),
+                    ratatui::crossterm::terminal::EnterAlternateScreen
+                ),
+                LinuxTerminalStep::Raw => ratatui::crossterm::terminal::enable_raw_mode(),
+                _ => unreachable!("only startup steps are requested"),
+            },
+            || {
+                ratatui::Terminal::with_options(
+                    crate::terminal::backend(),
+                    ratatui::TerminalOptions {
+                        viewport: ratatui::Viewport::Fullscreen,
+                    },
+                )
+            },
+            linux_restore_terminal_step,
+        )?;
+        // Terminal::draw may hide the cursor, including on onboarding screens
+        // that do not enable mouse capture or select a cursor shape.
+        guard.cursor = true;
+        Ok((guard, terminal))
+    }
+
     #[cfg(target_os = "linux")]
     fn enter() -> Result<(Self, crate::terminal::DefaultTerminal), String> {
         let mut guard = Self::default();
@@ -347,6 +376,13 @@ impl LinuxTerminalGuard {
 #[cfg(any(target_os = "linux", windows))]
 fn linux_restore_terminal_step(step: LinuxTerminalStep) -> std::io::Result<()> {
     match step {
+        #[cfg(windows)]
+        LinuxTerminalStep::Cursor => ratatui::crossterm::execute!(
+            std::io::stdout(),
+            ratatui::crossterm::cursor::Show,
+            ratatui::crossterm::cursor::SetCursorStyle::DefaultUserShape
+        ),
+        #[cfg(not(windows))]
         LinuxTerminalStep::Cursor => ratatui::crossterm::execute!(
             std::io::stdout(),
             ratatui::crossterm::cursor::SetCursorStyle::DefaultUserShape
@@ -360,6 +396,37 @@ fn linux_restore_terminal_step(step: LinuxTerminalStep) -> std::io::Result<()> {
         LinuxTerminalStep::Alternate => ratatui::crossterm::execute!(
             std::io::stdout(),
             ratatui::crossterm::terminal::LeaveAlternateScreen
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn enter_terminal_with<T>(
+    mut acquire: impl FnMut(LinuxTerminalStep) -> std::io::Result<()>,
+    make_terminal: impl FnOnce() -> std::io::Result<T>,
+    mut restore: impl FnMut(LinuxTerminalStep) -> std::io::Result<()>,
+) -> Result<(LinuxTerminalGuard, T), String> {
+    let mut guard = LinuxTerminalGuard::default();
+    for step in [LinuxTerminalStep::Alternate, LinuxTerminalStep::Raw] {
+        if let Err(error) = acquire(step) {
+            return linux_finish_guarded_terminal(
+                Err(format!("Can't initialize terminal ({step:?}): {error}")),
+                &mut guard,
+                &mut restore,
+            );
+        }
+        match step {
+            LinuxTerminalStep::Alternate => guard.alternate = true,
+            LinuxTerminalStep::Raw => guard.raw = true,
+            _ => unreachable!("fixed startup steps"),
+        }
+    }
+    match make_terminal() {
+        Ok(terminal) => Ok((guard, terminal)),
+        Err(error) => linux_finish_guarded_terminal(
+            Err(format!("Can't initialize terminal: {error}")),
+            &mut guard,
+            &mut restore,
         ),
     }
 }
@@ -3568,10 +3635,9 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
     // into the bottom region, sized fresh each frame by
     // `render::footer_height` — the one draw routine every redraw point in
     // this loop shares.
-    // The alternate screen keeps the shell scrollback intact. Linux owns
-    // each acquired terminal state through a guard; other platforms retain
-    // the existing ratatui initialization and restoration path.
-    #[cfg(not(target_os = "linux"))]
+    // The alternate screen keeps the shell scrollback intact. Linux and
+    // Windows own each acquired terminal state through a guard.
+    #[cfg(not(any(target_os = "linux", windows)))]
     if let Err(e) = ratatui::crossterm::execute!(
         std::io::stdout(),
         ratatui::crossterm::terminal::EnterAlternateScreen
@@ -3579,7 +3645,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         eprintln!("Can't enter the alternate screen: {e}");
         return ExitCode::FAILURE;
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let terminal = RefCell::new(crate::terminal::init_with_options(
         ratatui::TerminalOptions {
             viewport: ratatui::Viewport::Fullscreen,
@@ -3597,7 +3663,15 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(windows)]
+    let (mut terminal_guard, terminal) = match LinuxTerminalGuard::enter() {
+        Ok(started) => started,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    #[cfg(any(target_os = "linux", windows))]
     let terminal = {
         terminal_guard.enable_mouse_and_cursor();
         RefCell::new(terminal)
@@ -3611,7 +3685,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
     // retained for non-wrapped backends. Best-effort: a terminal that
     // doesn't support mouse reporting just keeps not sending mouse events,
     // same as before.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = ratatui::crossterm::execute!(
         std::io::stdout(),
         ratatui::crossterm::event::EnableMouseCapture,
@@ -3625,7 +3699,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
     // characters instead of on top of one, so this can't happen
     // regardless of what's under it. Best-effort: an unsupported terminal
     // just keeps its own default cursor shape, which is cosmetic only.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = ratatui::crossterm::execute!(
         std::io::stdout(),
         ratatui::crossterm::cursor::SetCursorStyle::BlinkingBar
@@ -7535,7 +7609,16 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         terminal_guard.restore(),
         signal::pending_linux_process_shutdown(),
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(windows)]
+    let (exit_code, restoration_error) = match linux_finish_guarded_terminal(
+        Ok(exit_code),
+        &mut terminal_guard,
+        linux_restore_terminal_step,
+    ) {
+        Ok(code) => (code, None),
+        Err(error) => (ExitCode::FAILURE, Some(error)),
+    };
+    #[cfg(any(target_os = "linux", windows))]
     if let Some(error) = restoration_error {
         fatal_message = Some(match fatal_message.take() {
             Some(previous) => format!("{previous}; {error}"),
@@ -7543,11 +7626,11 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         });
     }
     // ratatui restores the alternate screen on the other platforms.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     crate::terminal::restore();
     // Restore the terminal's own default cursor shape, undoing the
     // BlinkingBar set at startup — best-effort, same as the set itself.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = ratatui::crossterm::execute!(
         std::io::stdout(),
         ratatui::crossterm::cursor::SetCursorStyle::DefaultUserShape
@@ -7557,7 +7640,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
     // whatever the user's shell does next (e.g. text selection with the
     // mouse would stop working until they open and close another
     // mouse-reporting program).
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = ratatui::crossterm::execute!(
         std::io::stdout(),
         ratatui::crossterm::event::DisableBracketedPaste,

@@ -990,7 +990,39 @@ async fn run_mode(
     outcome
 }
 
-/// Preserve the existing non-Linux onboarding behavior.
+#[cfg(windows)]
+fn finish_windows_terminal<T>(
+    outcome: Result<T, OnboardingError>,
+    restoration: std::io::Result<()>,
+) -> Result<T, OnboardingError> {
+    match restoration {
+        Ok(()) => outcome,
+        Err(error) => Err(OnboardingError::Auth(match outcome {
+            Ok(_) => format!("terminal restoration failed: {error}"),
+            Err(primary) => format!("{primary}; terminal restoration failed: {error}"),
+        })),
+    }
+}
+
+#[cfg(windows)]
+fn restore_windows_subscription<T>(
+    subscription: &Result<T, polaris_auth::AuthError>,
+    restoration: std::io::Result<()>,
+) -> Result<(), OnboardingError> {
+    match restoration {
+        Ok(()) => Ok(()),
+        Err(error) => finish_windows_terminal(
+            subscription
+                .as_ref()
+                .map(|_| ())
+                .map_err(|primary| OnboardingError::Auth(primary.to_string())),
+            Err(error),
+        ),
+    }
+}
+
+/// Windows uses the shared terminal guard; other non-Linux platforms retain
+/// their existing initialization and restoration behavior.
 #[cfg(not(target_os = "linux"))]
 async fn run_mode(
     mode: LoginMode<'_>,
@@ -1001,6 +1033,10 @@ async fn run_mode(
         return Err(OnboardingError::NonInteractive);
     }
 
+    #[cfg(windows)]
+    let (mut terminal_guard, mut terminal) =
+        crate::LinuxTerminalGuard::enter().map_err(OnboardingError::Auth)?;
+    #[cfg(not(windows))]
     let mut terminal = crate::terminal::init();
     let mut selected = Choice::ChatGpt;
 
@@ -1053,12 +1089,23 @@ async fn run_mode(
                     });
                 };
                 let result = legacy_subscription(auth_store_path, &mut terminal).await;
+                #[cfg(windows)]
+                restore_windows_subscription(&result, terminal_guard.restore())?;
+                #[cfg(not(windows))]
                 crate::terminal::restore();
                 if matches!(&result, Err(polaris_auth::AuthError::Denied(reason)) if reason == "cancelled")
                 {
                     break 'outer Err(OnboardingError::Cancelled);
                 }
-                terminal = crate::terminal::init();
+                #[cfg(windows)]
+                {
+                    (terminal_guard, terminal) =
+                        crate::LinuxTerminalGuard::enter().map_err(OnboardingError::Auth)?;
+                }
+                #[cfg(not(windows))]
+                {
+                    terminal = crate::terminal::init();
+                }
                 match result {
                     Ok(_) => {
                         break 'outer Ok(signed_in(decider_step(
@@ -1128,8 +1175,15 @@ async fn run_mode(
         }
     };
 
-    crate::terminal::restore();
-    outcome
+    #[cfg(windows)]
+    {
+        finish_windows_terminal(outcome, terminal_guard.restore())
+    }
+    #[cfg(not(windows))]
+    {
+        crate::terminal::restore();
+        outcome
+    }
 }
 
 #[cfg(test)]
@@ -1137,6 +1191,55 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    #[cfg(windows)]
+    #[test]
+    fn windows_onboarding_terminal_restoration_preserves_cancel_and_reports_cleanup_failure() {
+        assert!(matches!(
+            finish_windows_terminal::<()>(Err(OnboardingError::Cancelled), Ok(())),
+            Err(OnboardingError::Cancelled)
+        ));
+        assert_eq!(finish_windows_terminal(Ok(42), Ok(())).unwrap(), 42);
+        for outcome in [Ok(()), Err(OnboardingError::Auth("read failed".into()))] {
+            let failed = outcome.is_err();
+            let error = finish_windows_terminal(
+                outcome,
+                Err(std::io::Error::other("fixture cleanup failed")),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("terminal restoration failed: fixture cleanup failed"));
+            assert_eq!(error.contains("read failed"), failed);
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_onboarding_terminal_legacy_failure_survives_cleanup_failure() {
+        for primary in [
+            polaris_auth::AuthError::Denied("cancelled".into()),
+            polaris_auth::AuthError::Protection,
+        ] {
+            let expected = primary.to_string();
+            let subscription: Result<(), _> = Err(primary);
+            // Successful restoration leaves retry/cancel handling to the caller.
+            restore_windows_subscription(&subscription, Ok(())).unwrap();
+            let error = restore_windows_subscription(
+                &subscription,
+                Err(std::io::Error::other("fixture cleanup failed")),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(&expected));
+            assert!(error.contains("terminal restoration failed: fixture cleanup failed"));
+        }
+        restore_windows_subscription(&Ok(()), Ok(())).unwrap();
+        assert!(
+            restore_windows_subscription(
+                &Ok(()),
+                Err(std::io::Error::other("fixture cleanup failed"))
+            )
+            .is_err()
+        );
+    }
     #[cfg(target_os = "linux")]
     use std::cell::Cell;
 

@@ -45,6 +45,9 @@ fn native_screen_copy_driver() {
             screen.selection.clear();
         }
     }
+    #[cfg(windows)]
+    let (mut terminal_guard, mut terminal) = crate::LinuxTerminalGuard::enter().unwrap();
+    #[cfg(not(windows))]
     let mut terminal = init();
     let screen = terminal.backend().screen.clone();
     let capture: Rc<dyn ScreenAccess> = Rc::new(Capture {
@@ -81,5 +84,8 @@ fn native_screen_copy_driver() {
                 std::fs::write(root.join("metrics.json"),serde_json::to_vec(&serde_json::json!({"ready":true,"opened":opened,"barriers":barriers,"page":page})).unwrap()).unwrap();
             }
         });
+    #[cfg(windows)]
+    terminal_guard.restore().unwrap();
+    #[cfg(not(windows))]
     restore();
 }

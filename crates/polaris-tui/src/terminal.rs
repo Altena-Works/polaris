@@ -1,7 +1,9 @@
 //! Shared visible-cell selection across TUI screens, with no history or disk sink.
 use crate::screen_selection::{Effect, Selection};
+#[cfg(not(windows))]
+use ratatui::TerminalOptions;
 use ratatui::{
-    Terminal, TerminalOptions,
+    Terminal,
     backend::{Backend, ClearType, CrosstermBackend, WindowSize},
     buffer::{Buffer, Cell},
     crossterm::{
@@ -543,6 +545,7 @@ fn pasted_char(event: &Event) -> Option<char> {
         _ => None,
     }
 }
+#[cfg(not(windows))]
 pub(crate) fn restore() {
     let active = CURRENT.with(|slot| slot.borrow_mut().take());
     if let Some((_, active)) = active
@@ -553,6 +556,7 @@ pub(crate) fn restore() {
     let _ = execute!(io::stdout(), event::DisableMouseCapture);
     ratatui::restore();
 }
+#[cfg(not(windows))]
 fn panic_hook() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -563,11 +567,13 @@ fn panic_hook() {
         }));
     });
 }
+#[cfg(not(windows))]
 pub(crate) fn init_with_options(options: TerminalOptions) -> DefaultTerminal {
     panic_hook();
     ratatui::crossterm::terminal::enable_raw_mode().expect("failed to initialize terminal");
     Terminal::with_options(backend(), options).expect("failed to initialize terminal")
 }
+#[cfg(not(windows))]
 pub(crate) fn init() -> DefaultTerminal {
     panic_hook();
     ratatui::crossterm::terminal::enable_raw_mode().expect("failed to initialize terminal");

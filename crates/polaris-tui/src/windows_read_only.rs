@@ -1,7 +1,9 @@
 //! Provider-free Windows browsing while native mutation owners are unavailable.
 
+use super::LinuxTerminalGuard as TerminalGuard;
+#[cfg(test)]
+use super::LinuxTerminalStep as TerminalStep;
 use super::*;
-use super::{LinuxTerminalGuard as TerminalGuard, LinuxTerminalStep as TerminalStep};
 use ratatui::backend::Backend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::io::{self, IsTerminal};
@@ -21,25 +23,7 @@ pub fn run_windows_read_only() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let initialized = enter_terminal_with(
-        |step| match step {
-            TerminalStep::Alternate => ratatui::crossterm::execute!(
-                io::stdout(),
-                ratatui::crossterm::terminal::EnterAlternateScreen
-            ),
-            TerminalStep::Raw => ratatui::crossterm::terminal::enable_raw_mode(),
-            _ => unreachable!("only startup steps are requested"),
-        },
-        || {
-            ratatui::Terminal::with_options(
-                crate::terminal::backend(),
-                ratatui::TerminalOptions {
-                    viewport: ratatui::Viewport::Fullscreen,
-                },
-            )
-        },
-        linux_restore_terminal_step,
-    );
+    let initialized = TerminalGuard::enter();
     let (mut guard, mut terminal) = match initialized {
         Ok(initialized) => initialized,
         Err(error) => {
@@ -56,36 +40,6 @@ pub fn run_windows_read_only() -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
-    }
-}
-
-fn enter_terminal_with<T>(
-    mut acquire: impl FnMut(TerminalStep) -> io::Result<()>,
-    make_terminal: impl FnOnce() -> io::Result<T>,
-    mut restore: impl FnMut(TerminalStep) -> io::Result<()>,
-) -> Result<(TerminalGuard, T), String> {
-    let mut guard = TerminalGuard::default();
-    for step in [TerminalStep::Alternate, TerminalStep::Raw] {
-        if let Err(error) = acquire(step) {
-            return linux_finish_guarded_terminal(
-                Err(format!("Can't initialize terminal ({step:?}): {error}")),
-                &mut guard,
-                &mut restore,
-            );
-        }
-        match step {
-            TerminalStep::Alternate => guard.alternate = true,
-            TerminalStep::Raw => guard.raw = true,
-            _ => unreachable!("fixed startup steps"),
-        }
-    }
-    match make_terminal() {
-        Ok(terminal) => Ok((guard, terminal)),
-        Err(error) => linux_finish_guarded_terminal(
-            Err(format!("Can't initialize terminal: {error}")),
-            &mut guard,
-            &mut restore,
-        ),
     }
 }
 
