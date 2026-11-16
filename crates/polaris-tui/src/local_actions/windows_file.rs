@@ -1,7 +1,7 @@
 //! Host-owned new-file saves bound to a retained, non-reparse parent.
+use crate::windows_paths::{final_path, plain_path, same};
 use polaris_auth::protection::{
     ProtectedPathsSnapshot, WindowsFileIdentity, WindowsPinnedDirectory,
-    validate_windows_absolute_path,
 };
 use std::{
     fs::File,
@@ -15,47 +15,18 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE},
-    Globalization::{CSTR_EQUAL, CompareStringOrdinal},
+    Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-        OPEN_EXISTING, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+        VOLUME_NAME_DOS, VOLUME_NAME_GUID,
     },
 };
 
 const MAX_CONTENT: usize = 16 * 1024 * 1024;
 fn error() -> String {
     std::io::Error::last_os_error().to_string()
-}
-fn plain_path(path: &Path) -> Result<PathBuf, String> {
-    let text = path.to_str().ok_or("Invalid destination path")?;
-    let path = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text));
-    validate_windows_absolute_path(&path)
-        .map_err(|_| "The destination must be an unaliased absolute drive path".to_owned())?;
-    Ok(path)
-}
-fn same(left: &[u16], right: &[u16]) -> bool {
-    let (Ok(a), Ok(b)) = (i32::try_from(left.len()), i32::try_from(right.len())) else {
-        return false;
-    };
-    !left.is_empty()
-        && !right.is_empty()
-        && unsafe { CompareStringOrdinal(left.as_ptr(), a, right.as_ptr(), b, 1) } == CSTR_EQUAL
-}
-fn final_path(handle: HANDLE, volume: u32) -> Result<Vec<u16>, String> {
-    let mut name = vec![0u16; 32768];
-    let length =
-        unsafe { GetFinalPathNameByHandleW(handle, name.as_mut_ptr(), name.len() as u32, volume) };
-    if length == 0 {
-        return Err(error());
-    }
-    if length as usize >= name.len() {
-        return Err("The destination path is too long".into());
-    }
-    name.truncate(length as usize);
-    Ok(name)
 }
 fn native_open(
     path: &Path,

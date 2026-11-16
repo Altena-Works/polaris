@@ -24,6 +24,8 @@ mod input_preparation_tests;
 #[cfg(all(test, windows))]
 mod windows_admission_tests;
 #[cfg(windows)]
+mod windows_paths;
+#[cfg(windows)]
 mod windows_read_only;
 #[cfg(windows)]
 mod windows_workspace;
@@ -9252,7 +9254,7 @@ async fn handle_resume<B: ratatui::backend::Backend, R: approver::KeyReader>(
     status: &mut Status,
     local_lines: &mut Vec<ratatui::text::Line<'static>>,
 ) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let mut summaries = match sessions::try_list_sessions(sessions_dir) {
         Ok(summaries) => summaries,
         Err(error) => {
@@ -9260,7 +9262,7 @@ async fn handle_resume<B: ratatui::backend::Backend, R: approver::KeyReader>(
             return;
         }
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let mut summaries = sessions::list_sessions(sessions_dir);
     let Some(data_root) = sessions_dir.parent() else {
         *status = Status::Notice("Invalid v2 session storage location".into());
@@ -9308,13 +9310,33 @@ async fn handle_resume<B: ratatui::backend::Backend, R: approver::KeyReader>(
                 },
             ));
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        match sessions::try_list_v2_sessions(
+            data_root,
+            &state_dir.join("memory.sqlite3"),
+            project_id,
+            cwd_display,
+        ) {
+            Ok(v2) => summaries.extend(v2),
+            Err(error) => {
+                *status = Status::Error(format!(
+                    "Cannot read the saved v2 conversation list: {error}"
+                ));
+                return;
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         summaries.extend(sessions::list_v2_sessions(
             data_root,
             &state_dir.join("memory.sqlite3"),
             project_id,
             cwd_display,
         ));
+    }
+    #[cfg(windows)]
+    if summaries.len() > sessions::SessionListLimits::default().max_sessions {
+        *status = Status::Error("The conversation list exceeds 256 entries".into());
+        return;
     }
     let groups = sessions::grouped(summaries, cwd_display);
     let Some(selected) = run_resume_picker(terminal, reader, &groups) else {
@@ -9345,6 +9367,8 @@ async fn handle_resume<B: ratatui::backend::Backend, R: approver::KeyReader>(
         #[cfg(target_os = "linux")]
         let mut compatibility_published = false;
         let result = async {
+            #[cfg(windows)]
+            sessions::validate_windows_v2_directory(&selected.path).map_err(|e| e.to_string())?;
             let persistence = polaris_core::session_store::PersistedSession::open(
                 data_root,
                 &state_dir.join("memory.sqlite3"),
@@ -9605,7 +9629,12 @@ async fn handle_resume<B: ratatui::backend::Backend, R: approver::KeyReader>(
             Ok(false) => {}
         }
     }
-    match persist::load_session(&new_session_path) {
+    #[cfg(windows)]
+    let loaded =
+        sessions::read_windows_legacy_session(&new_session_path).map(|session| (session, false));
+    #[cfg(not(windows))]
+    let loaded = persist::load_session(&new_session_path);
+    match loaded {
         Ok((mut loaded, truncated)) => {
             if let Some(previous) = session.persistence.clone() {
                 let Some(project_id) = project_id.as_deref() else {
@@ -9685,9 +9714,16 @@ async fn handle_resume<B: ratatui::backend::Backend, R: approver::KeyReader>(
                 loaded.input_preparation = session.input_preparation;
                 *session = loaded;
             }
-            *session_started_at_millis = persist::read_meta(&new_meta_path)
-                .map(|m| m.started_at_millis)
-                .unwrap_or_else(now_millis);
+            #[cfg(windows)]
+            {
+                *session_started_at_millis = selected.started_at_millis;
+            }
+            #[cfg(not(windows))]
+            {
+                *session_started_at_millis = persist::read_meta(&new_meta_path)
+                    .map(|m| m.started_at_millis)
+                    .unwrap_or_else(now_millis);
+            }
             *session_path = new_session_path;
             *meta_path = new_meta_path;
             local_lines.clear();

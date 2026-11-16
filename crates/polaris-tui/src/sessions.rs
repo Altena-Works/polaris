@@ -10,6 +10,11 @@ use polaris_core::session_store::PersistedSession;
 
 use crate::persist;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::validate_v2_directory as validate_windows_v2_directory;
+
 const PREVIEW_CHARS: usize = 60;
 
 /// Shared bounds for the resume picker and exact saved-selection checks.
@@ -50,12 +55,26 @@ fn directory_entries(path: &Path, max: usize) -> std::io::Result<Vec<PathBuf>> {
     entries.sort();
     Ok(entries)
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn directory_entries(_path: &Path, _max: usize) -> std::io::Result<Vec<PathBuf>> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "Boundary-verified session listing is unavailable on this OS",
     ))
+}
+
+#[cfg(windows)]
+fn directory_entries(path: &Path, max: usize) -> std::io::Result<Vec<PathBuf>> {
+    windows::directory_entries(path, max)
+}
+#[cfg(windows)]
+pub(crate) fn read_bounded_session_file(
+    path: &Path,
+    max: usize,
+    total: &mut usize,
+    total_max: usize,
+) -> std::io::Result<Vec<u8>> {
+    windows::read_bounded_session_file(path, max, total, total_max)
 }
 
 /// A descriptor-bound read; never repairs a legacy tail or initializes SQLite.
@@ -128,7 +147,7 @@ pub(crate) fn read_bounded_session_file(
     }
     Ok(bytes)
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn read_bounded_session_file(
     _path: &Path,
     _max: usize,
@@ -319,11 +338,22 @@ pub fn try_list_v2_sessions_filtered_bounded(
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| list_error("Saved session ID is not UTF-8"))?;
+        #[cfg(windows)]
+        let candidate = windows::SessionDirectory::open(&path)?;
+        #[cfg(not(windows))]
         if !std::fs::symlink_metadata(&path)?.is_dir() {
             return Err(list_error(
                 "The saved v2 session is not a regular directory",
             ));
         }
+        #[cfg(windows)]
+        let state_bytes = candidate.read(
+            "state.json",
+            limits.max_file_bytes,
+            &mut total,
+            limits.max_total_bytes,
+        )?;
+        #[cfg(not(windows))]
         let state_bytes = read_bounded_session_file(
             &path.join("state.json"),
             limits.max_file_bytes,
@@ -339,6 +369,16 @@ pub fn try_list_v2_sessions_filtered_bounded(
         if state.project_id != project_id {
             continue;
         }
+        #[cfg(windows)]
+        candidate.validate_supported()?;
+        #[cfg(windows)]
+        let raw = candidate.read(
+            "raw.jsonl",
+            limits.max_file_bytes,
+            &mut total,
+            limits.max_total_bytes,
+        )?;
+        #[cfg(not(windows))]
         let raw = read_bounded_session_file(
             &path.join("raw.jsonl"),
             limits.max_file_bytes,
@@ -372,6 +412,9 @@ pub fn try_list_v2_sessions_filtered_bounded(
         if count == 0 {
             continue;
         }
+        #[cfg(windows)]
+        let started_at_millis = candidate.modified()?;
+        #[cfg(not(windows))]
         let started_at_millis = std::fs::symlink_metadata(&path)?
             .modified()?
             .duration_since(std::time::UNIX_EPOCH)
@@ -574,6 +617,19 @@ pub fn grouped(mut summaries: Vec<SessionSummary>, current_cwd: &str) -> Vec<Dir
         groups.insert(0, g);
     }
     groups
+}
+
+#[cfg(windows)]
+pub(crate) fn read_windows_legacy_session(
+    path: &Path,
+) -> std::io::Result<polaris_core::session::Session> {
+    let limits = SessionListLimits::default();
+    let bytes =
+        read_bounded_session_file(path, limits.max_file_bytes, &mut 0, limits.max_file_bytes)?;
+    Ok(polaris_core::session::Session {
+        messages: parse_legacy_messages(&bytes, limits.max_messages)?,
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
