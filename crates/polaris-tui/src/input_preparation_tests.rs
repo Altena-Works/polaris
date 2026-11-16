@@ -64,9 +64,9 @@ async fn tui_input_preparation_changes_only_the_sent_copy_and_survives_reopen() 
             continuation: None,
             workflow_mode_overridden: false,
             skills: &[],
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             management_effects: None,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             project_mutation: None,
         })
         .await

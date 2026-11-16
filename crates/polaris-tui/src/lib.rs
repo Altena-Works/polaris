@@ -5,7 +5,7 @@
 pub mod account;
 pub mod approver;
 mod auth_browser;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod binding_record;
 mod clipboard;
 #[cfg(unix)]
@@ -13,7 +13,7 @@ mod command_dispatch;
 #[cfg(test)]
 mod continuation_tests;
 mod conversation_view;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod draft;
 mod file_input;
 #[cfg(any(target_os = "macos", windows))]
@@ -25,6 +25,8 @@ mod input_preparation_tests;
 mod windows_admission_tests;
 #[cfg(windows)]
 mod windows_read_only;
+#[cfg(windows)]
+mod windows_workspace;
 #[cfg(windows)]
 pub use windows_read_only::run_windows_read_only;
 #[cfg(unix)]
@@ -105,7 +107,7 @@ use session_activation::{
     MAX_TOOL_MEMORY_ORIGINS, ProcessServices, apply_compaction_and_memory, apply_tool_memory,
     attach_process_services, configure_saved_tool_memory, saved_tool_memory_namespace,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use session_activation::{
     ModelBinding, SavedDraftTarget, apply_saved_binding, apply_saved_draft, opens_conversation,
     read_saved_activation,
@@ -433,13 +435,13 @@ impl approver::KeyReader for LinuxSignalAwareKeyReader {
 }
 
 /// How often an idle composer wakes to let the draft autosave run.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(any(unix, windows), not(target_os = "linux")))]
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Waits for the next terminal event. `tick` runs about every
 /// `IDLE_POLL_INTERVAL` while none has arrived and once more when one has;
 /// its `true` means an event is ready to read.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(any(unix, windows), not(target_os = "linux")))]
 fn read_idle_event_with(
     mut tick: impl FnMut(Duration) -> std::io::Result<bool>,
     read: impl FnOnce() -> std::io::Result<ratatui::crossterm::event::Event>,
@@ -617,10 +619,10 @@ struct WorkflowSessionArgs<'a> {
     continuation: Option<PreparedContinuation>,
     workflow_mode_overridden: bool,
     skills: &'a [Skill],
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     management_effects: Option<&'a polaris_core::management_effect::ManagementEffectStoreV1>,
-    #[cfg(unix)]
-    project_mutation: Option<&'a polaris_core::rewind_workspace::WorkspaceOwner>,
+    #[cfg(any(unix, windows))]
+    project_mutation: Option<&'a draft::WorkspaceOwner>,
 }
 
 fn ensure_history_backend(
@@ -814,9 +816,9 @@ async fn new_workflow_session(
         continuation,
         workflow_mode_overridden,
         skills,
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         management_effects,
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         project_mutation,
     } = args;
     let mut session = polaris_core::session::Session::new();
@@ -856,12 +858,12 @@ async fn new_workflow_session(
     } else if initial_phase.is_some() {
         return Err("--phase requires [workflow].enabled = true in configuration".into());
     }
-    // Production Unix input always needs the v2 admission owner, including
+    // Production session input always needs the v2 admission owner, including
     // workflow opt-out with legacy history. Isolated caller tests can still
     // exercise the older JSONL lifecycle without a management store.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let managed_fresh = management_effects.is_some();
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let managed_fresh = false;
     if !has_continuation
         && (managed_fresh
@@ -878,7 +880,7 @@ async fn new_workflow_session(
         // session under a second identity the CLI never looks in.
         let project_id = persist::project_identity(&polaris_core::project::resolve_root(cwd))
             .map_err(|error| error.to_string())?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let persistence = if let Some(effects) = management_effects {
             let owner = project_mutation.ok_or("project mutation owner is unavailable")?;
             let lease = owner.try_mutation().map_err(|error| error.to_string())?;
@@ -908,7 +910,7 @@ async fn new_workflow_session(
             )
             .map_err(|error| error.to_string())?
         };
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let persistence = polaris_core::session_store::PersistedSession::create(
             data_root,
             &state_dir.join("memory.sqlite3"),
@@ -3162,7 +3164,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
     let mut provider_name = cloud_provider_name.clone();
     // Where the `openai` provider sends: polaris-cli builds it from the same
     // variable, so a chat held through one server is told from another.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let openai_endpoint = (cloud_provider_name == "openai").then(|| {
         polaris_core::session_settings::SavedEndpointV1::from_base_url(
             std::env::var("POLARIS_BASE_URL").ok().as_deref(),
@@ -3207,6 +3209,52 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    };
+
+    #[cfg(windows)]
+    let rewind_workspace =
+        match windows_workspace::WindowsWorkspaceOwner::open(&args.cwd, &args.state_dir) {
+            Ok(owner) => Some(owner),
+            Err(error) => {
+                eprintln!("Cannot open the Windows session writer: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+    #[cfg(windows)]
+    let (management_effects, management_startup_blocker) = {
+        let owner = rewind_workspace.as_ref().expect("Windows startup owner");
+        let lease = match owner.try_mutation() {
+            Ok(lease) => lease,
+            Err(error) => {
+                eprintln!("Cannot acquire the Windows session writer: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let startup =
+            match polaris_core::management_effect::startup::WindowsManagementStartupV1::recover(
+                owner.project_root(),
+                &args.state_dir,
+                &lease,
+            ) {
+                Ok(startup) => startup,
+                Err(error) => {
+                    eprintln!("Cannot recover Windows session storage: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+        let blocker = startup.blocker.map(|effect| {
+            format!(
+                "Unresolved management operation {} ({}). New input cannot start{}",
+                effect.request.operation_id,
+                effect.request.inventory,
+                startup
+                    .workflow_recovery_issue
+                    .as_ref()
+                    .map(|reason| format!(". Recovery reason: {reason}"))
+                    .unwrap_or_default()
+            )
+        });
+        (startup.effects, blocker)
     };
 
     // Recover the management journal only after pending workspace file
@@ -3326,7 +3374,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
     // implicit session per project. Its JSONL id remains unwritten until the
     // first message; a prepared continuation retains its resolved v2 id.
     let blocked_session = {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             management_startup_blocker.as_ref().map(|_| {
                 let mut session = polaris_core::session::Session::new();
@@ -3336,7 +3384,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                 session
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             None
         }
@@ -3364,9 +3412,9 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
             continuation: args.continuation.clone(),
             workflow_mode_overridden: args.workflow_mode_overridden,
             skills: &effective_skills,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             management_effects: Some(&management_effects),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             project_mutation: rewind_workspace.as_ref(),
         })
         .await
@@ -3630,13 +3678,13 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         .to_string();
     let mut effort_name = cloud_effort_name.clone();
     let mut status = {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             management_startup_blocker
                 .map(Status::Error)
                 .unwrap_or(Status::Idle)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             Status::Idle
         }
@@ -3687,7 +3735,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
     // the real history.
     let mut local_lines: Vec<ratatui::text::Line<'static>> = Vec::new();
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut initial_saved_settings =
         match polaris_core::session_settings::SavedSessionSettingsV1::new(
             provider_name.clone(),
@@ -3702,7 +3750,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         use polaris_core::{session_settings::ToolMemoryModeV1, tool_memory::RetentionMode};
         initial_saved_settings.remember = args.remember;
@@ -3726,13 +3774,13 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
             }
         };
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut effective_saved_settings = initial_saved_settings.clone();
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut saved_settings_path: Option<PathBuf> = None;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut refresh_saved_settings = true;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut draft_autosave = draft::DraftAutosave::new();
     #[cfg(unix)]
     let mut last_submission_was_local = false;
@@ -3746,7 +3794,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
     // The child copies the parent's record, which `/model` never rewrites, so
     // it continues the binding in use instead of selecting what the record says.
     // Every pass takes it, so a fork that failed leaves nothing for `/resume`.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut keep_binding = false;
     // Conversations already told that a saved role binding no longer resolves.
     #[cfg(unix)]
@@ -3815,9 +3863,9 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         // `/new`, `/new fork`, and `/resume` replace the conversation owner.
         // Reattach process-owned services and selectors before accepting the
         // next input; none of these belong to durable conversation state.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let carried = std::mem::take(&mut keep_binding);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if refresh_saved_settings || saved_settings_path.as_ref() != Some(&session_path) {
             let switched = saved_settings_path.as_ref() != Some(&session_path);
             let activation = match read_saved_activation(
@@ -3894,7 +3942,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
             refresh_saved_settings = false;
             tool_memory_path = None;
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             // `/model` changes the process binding without saving preferences.
             // Unconfigured conversations and first-time settings writes must
@@ -3959,10 +4007,10 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         if redact_inline_secret_value(&mut input_buffer, &mut input_cursor, &mut input_history) {
             status = Status::Error("Secrets cannot be entered in the normal input field".into());
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let memory_activation =
             session_activation::MemoryActivation::from_saved(&effective_saved_settings);
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let memory_activation = session_activation::MemoryActivation::from_runtime(
             args.tool_memory,
             args.tool_memory_embedding.clone(),
@@ -4090,7 +4138,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                 }
                 // The idle tick stores the unsent draft once the composer has
                 // been quiet, so a closed terminal does not lose it.
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 let candidate = {
                     let tick = |wait: Duration| -> std::io::Result<bool> {
                         let ready = ratatui::crossterm::event::poll(wait)?;
@@ -4125,7 +4173,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                         Ok(None) | Err(_) => break 'outer ExitCode::FAILURE,
                     }
                 };
-                #[cfg(not(unix))]
+                #[cfg(not(any(unix, windows)))]
                 let candidate = match crate::terminal::read_event() {
                     Ok(e) => e,
                     Err(_) => break 'outer ExitCode::FAILURE,
@@ -5650,7 +5698,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         // binding it is held with cannot be saved with it: reopened elsewhere,
         // it would not know which model it needs. `held_with` is what the
         // sidechat this input may open is created with.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let (refusal, held_with) = match &unserved_binding {
             Some(needs) => (Some(needs.clone()), None),
             None => match binding_record::record(
@@ -5674,7 +5722,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                 ),
             },
         };
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let (refusal, held_with) = (unserved_binding.clone(), None);
         if let Some(message) = refusal {
             #[cfg(unix)]
@@ -5750,7 +5798,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
             break 'outer ExitCode::FAILURE;
         }
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if session.persistence.is_some() && !dispatching_queued_input {
             if let Err(error) = draft::save(
                 &session,

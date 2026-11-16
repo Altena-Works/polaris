@@ -3,28 +3,28 @@
 use std::path::Path;
 use std::sync::Arc;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use polaris_core::local_execution::LocalRouter;
 use polaris_core::session::Session;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use polaris_core::session_settings::{
     SavedBindingV1, SavedEndpointV1, SavedSessionSettingsV1, ToolMemoryModeV1,
 };
 use polaris_core::tool_memory::RetentionMode;
 use polaris_provider::Provider;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use polaris_provider::UsageMeter;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::model_menu::{self, LocalEndpoints, LocalMiss};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::{draft::DraftAutosave, input};
 use crate::{memory, persist, tool_memory};
 
 /// What a conversation is held with, as one of its two records says: the
 /// provider and model, and for an OpenAI-compatible provider where it was
 /// reached. Only the held-with record knows the endpoint.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Held {
     provider: String,
@@ -32,7 +32,7 @@ pub(super) struct Held {
     endpoint: Option<SavedEndpointV1>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Held {
     fn of_settings(settings: &SavedSessionSettingsV1) -> Self {
         Self {
@@ -51,7 +51,7 @@ impl Held {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) struct SavedActivationRead {
     /// The saved settings, or the live binding with the launch's flags when the
     /// conversation never saved any. Memory is activated from these.
@@ -65,7 +65,7 @@ pub(super) struct SavedActivationRead {
     draft: Option<String>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl SavedActivationRead {
     /// What there is to follow. Opening a conversation prefers the record, which
     /// keeps up with `/model`. A refresh of the same conversation follows only
@@ -80,7 +80,7 @@ impl SavedActivationRead {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn read_saved_activation(
     session: &Session,
     initial_settings: &SavedSessionSettingsV1,
@@ -116,7 +116,7 @@ pub(super) fn read_saved_activation(
 /// The provider and model the run uses, which `/model` also edits, and what
 /// this process can still switch to. Borrowed from `run`; none of it is
 /// conversation state.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) struct ModelBinding<'a> {
     pub(super) provider: &'a mut Arc<dyn Provider>,
     pub(super) provider_name: &'a mut String,
@@ -144,7 +144,7 @@ pub(super) struct ModelBinding<'a> {
 /// a parent that could not be served leaves its child unserved. Anything else
 /// that changes the conversation, such as `/resume`, opens it. `switched` is
 /// false for a refresh of the same conversation, which opens nothing.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn opens_conversation(
     switched: bool,
     carried: bool,
@@ -170,7 +170,7 @@ pub(super) fn opens_conversation(
 /// `opens_conversation`). Otherwise, for a refresh or a fork or rewind child,
 /// only a changed saved model on the provider already in use is applied; a
 /// switch to another provider that the person made with `/model` stands.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) async fn apply_saved_binding(
     activation: &SavedActivationRead,
     open: bool,
@@ -227,7 +227,7 @@ pub(super) async fn apply_saved_binding(
     open.then(|| needs_restart(saved))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn needs_local(saved: &Held, miss: LocalMiss) -> String {
     let what = format!("This chat needs {} ({})", saved.provider, saved.model);
     match miss {
@@ -243,7 +243,7 @@ fn needs_local(saved: &Held, miss: LocalMiss) -> String {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn needs_restart(saved: &Held) -> String {
     let mut how = match saved.provider.as_str() {
         "llamacpp" => format!("POLARIS_PROVIDER=llamacpp and --model {}", saved.model),
@@ -266,7 +266,7 @@ fn needs_restart(saved: &Held) -> String {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) struct SavedDraftTarget<'a> {
     pub(super) input_buffer: &'a mut String,
     pub(super) input_cursor: &'a mut usize,
@@ -274,7 +274,7 @@ pub(super) struct SavedDraftTarget<'a> {
     pub(super) autosave: &'a mut DraftAutosave,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn apply_saved_draft(activation: SavedActivationRead, target: SavedDraftTarget<'_>) {
     let Some(draft) = activation.draft else {
         return;
@@ -319,7 +319,7 @@ impl MemoryActivation {
         self.tool_mode.is_some() && self.embedding.is_some()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) fn from_saved(settings: &SavedSessionSettingsV1) -> Self {
         let tool_mode = match settings.tool_memory {
             ToolMemoryModeV1::Off => None,
@@ -336,7 +336,7 @@ impl MemoryActivation {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub(super) fn from_runtime(
         tool_mode: Option<RetentionMode>,
         embedding: Option<(String, String)>,
@@ -522,7 +522,7 @@ pub(super) fn configure_saved_tool_memory(
 
 /// Stand-ins for binding tests: a process that started on a hosted provider,
 /// and a loopback server that answers Ollama's two metadata routes.
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 pub(crate) mod fixtures {
     use super::*;
     use polaris_provider::{CompletionRequest, CompletionResponse, ProviderError};
@@ -675,7 +675,7 @@ pub(crate) mod fixtures {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::fixtures::{Process, closed_endpoint, fake_ollama};
     use super::*;
@@ -689,6 +689,50 @@ mod tests {
             from_record: None,
             draft: None,
         }
+    }
+
+    #[test]
+    fn opening_a_chat_restores_the_exact_draft_and_utf8_cursor() {
+        let mut activation = saved("codex", "gpt-6.1-sol");
+        let expected = "未送信の続き\n日本語とemoji 🦀";
+        activation.draft = Some(expected.to_owned());
+        let mut text = "another chat".to_owned();
+        let mut cursor = 3;
+        let mut history = input::History::new();
+        let mut autosave = DraftAutosave::new();
+        apply_saved_draft(
+            activation,
+            SavedDraftTarget {
+                input_buffer: &mut text,
+                input_cursor: &mut cursor,
+                input_history: &mut history,
+                autosave: &mut autosave,
+            },
+        );
+        assert_eq!(text, expected);
+        assert_eq!(cursor, expected.len());
+        assert!(text.is_char_boundary(cursor));
+        assert_eq!(history.pending_draft(&text), expected);
+    }
+
+    #[test]
+    fn refreshing_a_chat_does_not_replace_what_the_person_is_typing() {
+        let activation = saved("codex", "gpt-6.1-sol");
+        let mut text = "入力中の本文".to_owned();
+        let mut cursor = "入力".len();
+        let before = (text.clone(), cursor);
+        let mut history = input::History::new();
+        let mut autosave = DraftAutosave::new();
+        apply_saved_draft(
+            activation,
+            SavedDraftTarget {
+                input_buffer: &mut text,
+                input_cursor: &mut cursor,
+                input_history: &mut history,
+                autosave: &mut autosave,
+            },
+        );
+        assert_eq!((text, cursor), before);
     }
 
     /// A conversation that never saved settings but has its held-with record,

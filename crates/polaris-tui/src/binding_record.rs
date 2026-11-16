@@ -2,9 +2,10 @@
 //!
 //! Reopening the conversation then does not depend on a settings command.
 use crate::draft::DraftOwners;
+#[cfg(unix)]
+use polaris_core::rewind_workspace::ErrorKind;
 use polaris_core::{
     management_effect::ManagementOperationIdV1,
-    rewind_workspace::ErrorKind,
     session_settings::{
         SavedBindingV1, SavedEndpointV1, SessionSettingsCommandV1, SessionSettingsError,
         SessionSettingsOwnerV1,
@@ -72,7 +73,20 @@ fn save(owners: DraftOwners<'_>, binding: &SavedBindingV1) -> Result<(), String>
         return Ok(());
     }
     let lease = workspace.try_mutation().map_err(|error| {
-        if error.kind == ErrorKind::Busy {
+        let busy = {
+            #[cfg(unix)]
+            {
+                error.kind == ErrorKind::Busy
+            }
+            #[cfg(windows)]
+            {
+                matches!(
+                    error,
+                    polaris_core::project_mutation::ProjectMutationError::Busy
+                )
+            }
+        };
+        if busy {
             "another operation is using this project".to_owned()
         } else {
             error.to_string()
@@ -102,7 +116,7 @@ fn save(owners: DraftOwners<'_>, binding: &SavedBindingV1) -> Result<(), String>
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use polaris_core::{

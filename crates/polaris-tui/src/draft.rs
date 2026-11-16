@@ -1,7 +1,12 @@
 //! An unsent draft belongs to its conversation and never enters raw history.
+#[cfg(windows)]
+pub(crate) use crate::windows_workspace::WindowsWorkspaceOwner as WorkspaceOwner;
+#[cfg(unix)]
+use polaris_core::rewind_workspace::ErrorKind;
+#[cfg(unix)]
+pub(crate) use polaris_core::rewind_workspace::WorkspaceOwner;
 use polaris_core::{
     management_effect::{ManagementEffectStoreV1, ManagementOperationIdV1},
-    rewind_workspace::{ErrorKind, WorkspaceOwner},
     session::Session,
     session_settings::{SavedSessionSettingsV1, SessionSettingsCommandV1, SessionSettingsOwnerV1},
 };
@@ -65,7 +70,21 @@ fn store(
     }
     let lease = match workspace.try_mutation() {
         Ok(lease) => lease,
-        Err(error) if error.kind == ErrorKind::Busy => {
+        Err(error)
+            if {
+                #[cfg(unix)]
+                {
+                    error.kind == ErrorKind::Busy
+                }
+                #[cfg(windows)]
+                {
+                    matches!(
+                        error,
+                        polaris_core::project_mutation::ProjectMutationError::Busy
+                    )
+                }
+            } =>
+        {
             return Ok(Outcome::Deferred(error.to_string()));
         }
         Err(error) => return Err(error.to_string()),
@@ -172,7 +191,7 @@ impl DraftAutosave {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use polaris_core::{conversation_state::HistoryMode, session_store::PersistedSession};

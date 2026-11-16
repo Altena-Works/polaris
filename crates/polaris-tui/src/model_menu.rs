@@ -40,19 +40,19 @@ const LM_STUDIO_ENDPOINT: &str = "http://127.0.0.1:1234/";
 
 /// Where each local runtime is looked for. Held apart so a test can point the
 /// same code at a server of its own.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) struct LocalEndpoints<'a> {
     pub(super) ollama: &'a str,
     pub(super) lm_studio: &'a str,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) const LOOPBACK_ENDPOINTS: LocalEndpoints<'static> = LocalEndpoints {
     ollama: OLLAMA_ENDPOINT,
     lm_studio: LM_STUDIO_ENDPOINT,
 };
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl<'a> LocalEndpoints<'a> {
     /// The runtime a saved provider name stands for, and where it is looked for.
     /// Only what the `/model` picker lists: llama.cpp is started by the process.
@@ -120,7 +120,7 @@ async fn bind_local_model(
 }
 
 /// Why a conversation's saved local model could not be bound.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) enum LocalMiss {
     NotReachable,
     NotListed,
@@ -130,7 +130,7 @@ pub(super) enum LocalMiss {
 /// The `Local model` row for a model named in advance, as a conversation that
 /// was held with one needs it: the same discovery, selection, tool check and
 /// bind, without the picker.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) async fn bind_saved_local_model(
     runtime: Runtime,
     endpoint: &str,

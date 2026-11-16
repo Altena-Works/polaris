@@ -138,7 +138,7 @@ fn linux_signal_tui_diff_result_is_suppressed_after_latch() {
 
 /// D17: the draft autosave rides on the idle tick, so the composer must wake
 /// repeatedly while no key has arrived instead of blocking in one read.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(any(unix, windows), not(target_os = "linux")))]
 #[test]
 fn idle_reader_ticks_until_input_arrives_then_reads_once() {
     use ratatui::crossterm::event::Event;
@@ -5225,9 +5225,9 @@ async fn workflow_session_defaults_to_builtin_skills_and_supports_explicit_opt_o
             continuation: None,
             workflow_mode_overridden: false,
             skills: &[],
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             management_effects: None,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             project_mutation: None,
         })
         .await
@@ -5686,9 +5686,9 @@ async fn prepared_resume_uses_the_selected_v2_identity_history_and_workflow() {
         }),
         workflow_mode_overridden: false,
         skills: &[],
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         management_effects: None,
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         project_mutation: None,
     })
     .await
