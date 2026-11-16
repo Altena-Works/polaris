@@ -10,7 +10,9 @@ use polaris_core::{
     },
 };
 use polaris_provider::Message;
-use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{collections::BTreeMap, path::Path};
+#[cfg(unix)]
+use std::{fs, os::unix::fs::PermissionsExt};
 
 pub struct CliAdmission {
     store: SessionManagerStore,
@@ -29,11 +31,17 @@ impl CliAdmission {
         let snapshot = persistence.snapshot().map_err(|error| error.to_string())?;
         let current =
             SessionId::new(snapshot.state.session_id.clone()).map_err(|error| error.to_string())?;
-        let family_root = state_dir.join("tui-admissions-v1");
-        fs::create_dir_all(&family_root).map_err(|error| error.to_string())?;
-        fs::set_permissions(&family_root, fs::Permissions::from_mode(0o700))
-            .map_err(|error| error.to_string())?;
-        let family_root = fs::canonicalize(family_root).map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        let family_root = polaris_tui::prepare_windows_admission_directory(state_dir)?;
+        #[cfg(unix)]
+        let family_root = {
+            let family_root = state_dir.join("tui-admissions-v1");
+            fs::create_dir_all(&family_root).map_err(|error| error.to_string())?;
+            fs::set_permissions(&family_root, fs::Permissions::from_mode(0o700))
+                .map_err(|error| error.to_string())?;
+            let family_root = fs::canonicalize(family_root).map_err(|error| error.to_string())?;
+            family_root
+        };
         let (store, mut state) = SessionManagerStore::open_family_owned(&family_root, &current)
             .map_err(|error| error.to_string())?;
         polaris_tui::recover_admission_owner(

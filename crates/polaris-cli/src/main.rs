@@ -2,7 +2,7 @@
 //! variables, assembles the always-on context, and runs the agent loop once.
 
 use std::io::{self, Read, Write};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,12 +20,13 @@ use polaris_core::{
     stop::StopTracker,
     workflow::Phase,
 };
+#[cfg(unix)]
 use polaris_provider::openai::OpenAiProvider;
 use polaris_sandbox::{SandboxMode, SandboxPolicy};
 use serde::Deserialize;
 
 mod account;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod admission;
 #[cfg(unix)]
 mod agents_wrap;
@@ -45,7 +46,11 @@ mod startup_selection;
 mod windows_auth;
 #[cfg(windows)]
 mod windows_grants;
+#[cfg(windows)]
+mod windows_session;
 use startup_selection::{default_provider_name, selected_effort, selected_model};
+#[cfg(windows)]
+use windows_session::with_management_lease as with_cli_management_lease;
 #[cfg(test)]
 mod strict_history_tests;
 mod sync;
@@ -1493,9 +1498,13 @@ fn valid_legacy_session_id(id: &str) -> bool {
 }
 
 fn read_v2_target(data_root: &Path, project_id: &str, id: &str) -> std::io::Result<V2Target> {
+    #[cfg(windows)]
+    validate_windows_continuation(data_root, id)?;
     let store =
         polaris_core::conversation_state::ConversationStore::open(data_root, project_id, id)?;
     let snapshot = store.lock()?.snapshot()?;
+    #[cfg(windows)]
+    validate_windows_continuation(data_root, id)?;
     Ok(V2Target {
         id: snapshot.state.session_id,
         generation: snapshot.state.generation,
@@ -1505,6 +1514,7 @@ fn read_v2_target(data_root: &Path, project_id: &str, id: &str) -> std::io::Resu
     })
 }
 
+#[cfg(not(windows))]
 fn v2_entry_is_absent(data_root: &Path, id: &str) -> std::io::Result<bool> {
     let root = data_root.join("sessions-v2");
     match std::fs::symlink_metadata(&root) {
@@ -1521,10 +1531,47 @@ fn v2_entry_is_absent(data_root: &Path, id: &str) -> std::io::Result<bool> {
     }
 }
 
+#[cfg(windows)]
+fn validate_windows_continuation(data_root: &Path, id: &str) -> std::io::Result<()> {
+    if !valid_legacy_session_id(id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid saved session ID",
+        ));
+    }
+    polaris_tui::sessions::validate_windows_v2_directory(&data_root.join("sessions-v2").join(id))
+}
+
+#[cfg(windows)]
+fn v2_entry_is_absent(data_root: &Path, id: &str) -> std::io::Result<bool> {
+    match validate_windows_continuation(data_root, id) {
+        Ok(()) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 /// Computes the normal storage locations without creating their directories.
 /// Resume/fork validation must happen before onboarding or helper staging can
 /// leave unrelated files behind on a rejected target.
 fn preflight_storage_paths(cwd: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+    #[cfg(windows)]
+    let data_root = match std::env::var_os("POLARIS_DATA_DIR") {
+        Some(value) => {
+            let path = PathBuf::from(value);
+            polaris_auth::protection::validate_windows_absolute_path(&path).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "POLARIS_DATA_DIR must name an unaliased absolute drive path",
+                )
+            })?;
+            path
+        }
+        None => polaris_auth::protection::trusted_home()
+            .map_err(io::Error::other)?
+            .join(".polaris"),
+    };
+    #[cfg(not(windows))]
     let data_root =
         match std::env::var_os("POLARIS_DATA_DIR") {
             Some(value) if value.is_empty() => {
@@ -1572,13 +1619,18 @@ fn resolve_continuation(
         (Some(id), None) => {
             if valid_legacy_session_id(id) && v2_entry_is_absent(data_root, id)? {
                 let legacy = legacy_sessions_dir.join(format!("{id}.jsonl"));
+                #[cfg(not(windows))]
                 let metadata = std::fs::symlink_metadata(&legacy)?;
+                #[cfg(not(windows))]
                 if !metadata.file_type().is_file() {
                     return Err(std::io::Error::other(
                         "legacy session is not a regular file",
                     ));
                 }
+                #[cfg(not(windows))]
                 let legacy_session = polaris_tui::persist::read_session_strict(&legacy)?;
+                #[cfg(windows)]
+                let legacy_session = polaris_tui::sessions::read_windows_legacy_session(&legacy)?;
                 return Ok(Some(ResolvedContinuation {
                     kind: polaris_tui::ContinuationKind::Resume,
                     source: ContinuationSource::Legacy(legacy_session.messages),
@@ -1696,6 +1748,8 @@ fn prepare_continuation_with(
 ) -> std::io::Result<polaris_tui::PreparedContinuation> {
     let persistence = match resolved.source {
         ContinuationSource::V2(target) => {
+            #[cfg(windows)]
+            validate_windows_continuation(data_root, &target.id)?;
             let persistence = polaris_core::session_store::PersistedSession::open(
                 data_root, database, project_id, &target.id,
             )?;
@@ -1710,6 +1764,8 @@ fn prepare_continuation_with(
                     "The v2 session changed after verification. Resume it again",
                 ));
             }
+            #[cfg(windows)]
+            validate_windows_continuation(data_root, &target.id)?;
             match resolved.kind {
                 polaris_tui::ContinuationKind::Resume => persistence,
                 polaris_tui::ContinuationKind::Fork => fork(&persistence)?,
@@ -1795,7 +1851,7 @@ fn with_cli_management_lease<T>(
     action(&lease, &effects, &rewind)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(clippy::too_many_arguments)]
 fn apply_cli_workflow_override(
     session: &mut Session,
@@ -1823,7 +1879,7 @@ fn apply_cli_workflow_override(
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(clippy::too_many_arguments)]
 fn apply_cli_workflow_override_with_confirmation<R: BufRead, W: Write>(
     session: &mut Session,
@@ -1928,7 +1984,7 @@ fn apply_cli_workflow_override_with_confirmation<R: BufRead, W: Write>(
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn cli_workflow_mode_name(config: &polaris_core::workflow::WorkflowConfig) -> &'static str {
     if !config.enabled {
         "off"
@@ -2556,6 +2612,11 @@ where
 
 async fn main_with_args(mut args: Args) -> ExitCode {
     #[cfg(windows)]
+    if let Err(error) = windows_auth::reject_legacy_helper(&args) {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
+    #[cfg(windows)]
     if polaris_mcp::entry_gate::verify_current_entry().is_err() {
         eprintln!("Windows entry admission changed. Nothing was started.");
         return ExitCode::FAILURE;
@@ -2588,7 +2649,6 @@ async fn main_with_args(mut args: Args) -> ExitCode {
         eprintln!("Cannot initialize protected authentication storage: {error}");
         return ExitCode::FAILURE;
     }
-    #[cfg(not(windows))]
     let tool_memory_embedding = args
         .tool_memory_embedding_url
         .clone()
@@ -2723,24 +2783,28 @@ async fn main_with_args(mut args: Args) -> ExitCode {
         None => {}
     }
 
-    #[cfg(windows)]
-    {
+    // Keep the ordinary Windows entry closed until M4/M5 native acceptance.
+    // The shared call below still type-checks the complete Windows assembly.
+    if cfg!(windows) {
         eprintln!(
             "Windows lacks the required execution and mutation protections. No changes were made."
         );
-        ExitCode::FAILURE
+        return ExitCode::FAILURE;
     }
-    #[cfg(not(windows))]
-    {
-        run_native_turn(args, tool_memory_embedding).await
-    }
+    run_native_turn(args, tool_memory_embedding).await
 }
 
-#[cfg(not(windows))]
 async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, String)>) -> ExitCode {
+    #[cfg(windows)]
+    if let Err(error) = windows_auth::prepare_turn(&args) {
+        eprintln!("Cannot initialize the Windows turn: {error}");
+        return ExitCode::FAILURE;
+    }
+    #[cfg(not(windows))]
     if args.confined_read {
         return run_confined_read();
     }
+    #[cfg(not(windows))]
     if args.confined_apply {
         return run_confined_apply();
     }
@@ -2826,6 +2890,17 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
         eprintln!("Cannot verify execution permission for the saved conversation: {error}");
         return ExitCode::FAILURE;
     }
+    #[cfg(windows)]
+    if let Err(error) = with_cli_management_lease(
+        &cwd,
+        &preflight_state_dir,
+        preflight_data_root,
+        &project_id,
+        |_, _, _| Ok(()),
+    ) {
+        eprintln!("Cannot recover Windows session storage before provider startup: {error}");
+        return ExitCode::FAILURE;
+    }
     let history_mode = resolved_continuation
         .as_ref()
         .map(|continuation| continuation.history_mode)
@@ -2877,6 +2952,25 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
                     .ok()
                     .and_then(|p| polaris_auth::api_key::load_from(&p).ok().flatten())
                     .is_some();
+            #[cfg(windows)]
+            let has_legacy_credentials = match windows_auth::has_legacy_credentials() {
+                Ok(present) => present,
+                Err(error) => {
+                    eprintln!("Cannot inspect protected credentials: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            #[cfg(windows)]
+            let has_saved_codex_credentials = has_legacy_credentials
+                || (!has_openai_key
+                    && match account::has_registrations() {
+                        Ok(registered) => registered,
+                        Err(error) => {
+                            eprintln!("{error}");
+                            return ExitCode::FAILURE;
+                        }
+                    });
+            #[cfg(not(windows))]
             let has_saved_codex_credentials = polaris_auth::store::default_path()
                 .ok()
                 .map(|p| p.exists())
@@ -2924,6 +3018,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
     );
     let tier_weights = prepared_providers.tier_weights.clone();
     // The weight that makes the AGENTS.md copies, taken before `tier_weights` is handed on.
+    #[cfg(unix)]
     let wrap_maker = tier_weights.get("giant").cloned();
     // `turn-only`: the lightest weight writes its ledger lines;
     // the session's own model never does.
@@ -3089,7 +3184,23 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
     };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let helper = prepared_helper.helper_path().to_owned();
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    let prepared_windows_helper =
+        match polaris_auth::protection::WindowsPinnedDirectory::open_existing(&project_root)
+            .map_err(|error| error.to_string())
+            .and_then(|root| {
+                polaris_core::windows_helper_host::prepare_current(root, sandbox.mode())
+                    .map_err(|error| error.to_string())
+            }) {
+            Ok(helper) => helper,
+            Err(error) => {
+                eprintln!("Cannot prepare the native Windows helper: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+    #[cfg(windows)]
+    let helper = prepared_windows_helper.helper_path().to_owned();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let helper = match polaris_sandbox::stage::staged_helper(&sandbox, &state_dir) {
         Ok(p) => p,
         Err(e) => {
@@ -3142,7 +3253,15 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
         }
         _ => agents_refresh,
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let constitution = match polaris_auth::protection::trusted_home() {
+        Ok(home) => constitution::load_from(Some(&home.join(".polaris/AGENTS.md")), &project_root),
+        Err(error) => {
+            eprintln!("Cannot locate the protected instruction home: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
     let constitution = constitution::load(&project_root);
     let environment = constitution::environment_block(&cwd, &project_root, None);
 
@@ -3235,7 +3354,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
     );
     let continuation = match resolved_continuation {
         Some(resolved) => {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             let prepared = with_cli_management_lease(
                 &cwd,
                 &state_dir,
@@ -3249,7 +3368,13 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
                             &project_id,
                             &target.id,
                         )?;
+                        #[cfg(unix)]
                         polaris_core::rewind_admission::validate_execution(rewind, &source)?;
+                        #[cfg(windows)]
+                        {
+                            let _ = (rewind, source);
+                            validate_windows_continuation(data_root, &target.id)?;
+                        }
                     }
                     let switch = polaris_core::session_switch::SessionSwitchOwner {
                         effects,
@@ -3275,7 +3400,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
                     )
                 },
             );
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             let prepared = prepare_continuation(
                 resolved,
                 data_root,
@@ -3462,7 +3587,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
                     .as_ref()
                     .map(|continuation| Ok(continuation.persistence.clone())),
                 (None, None) => {
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     let created = with_cli_management_lease(
                         &cwd,
                         &state_dir,
@@ -3491,7 +3616,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
                             .map_err(|error| std::io::Error::other(error.to_string()))
                         },
                     );
-                    #[cfg(not(unix))]
+                    #[cfg(not(any(unix, windows)))]
                     let created = polaris_core::session_store::PersistedSession::create(
                         data_root,
                         &database,
@@ -3530,7 +3655,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
             if (args.resume.is_some() || args.fork.is_some())
                 && let Some(mode) = args.workflow_mode
             {
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 if let Err(error) = apply_cli_workflow_override(
                     &mut session,
                     mode,
@@ -3543,7 +3668,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
                     eprintln!("Cannot save the workflow change: {error}");
                     return ExitCode::FAILURE;
                 }
-                #[cfg(not(unix))]
+                #[cfg(not(any(unix, windows)))]
                 {
                     let _ = mode;
                     eprintln!("A workflow change requires a management operation");
@@ -3786,7 +3911,16 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
                 }
                 (store, Arc::new(activity))
             };
-            #[cfg(unix)]
+            #[cfg(windows)]
+            let (_management_effects, _project_activity) =
+                match windows_session::begin_activity(&cwd, &state_dir) {
+                    Ok(owner) => owner,
+                    Err(error) => {
+                        eprintln!("Cannot start Windows CLI activity: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            #[cfg(any(unix, windows))]
             let mut cli_admission =
                 match admission::CliAdmission::reserve(&state_dir, &session, &prompt) {
                     Ok(admission) => admission,
@@ -3797,7 +3931,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
                 };
             macro_rules! abort_before_input {
                 ($($argument:tt)*) => {{
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     if let Err(error) = cli_admission.cancel_before_append() {
                         eprintln!("Cannot cancel admitted input: {error}");
                     }
@@ -3881,14 +4015,14 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
             if args.mcp_prompt.is_some() && mcp_runtime.is_none() {
                 abort_before_input!("Cannot select an MCP prompt: MCP servers are unavailable");
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             if let Err(error) =
                 cli_admission.append_and_start(&mut session, &prompt, selected_prompt_message)
             {
                 eprintln!("Cannot save and start CLI input: {error}");
                 return ExitCode::FAILURE;
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             if let Some(message) = selected_prompt_message {
                 if let Err(error) = session.push_user_with_supplement(&prompt, message) {
                     eprintln!("Cannot save input with an MCP prompt: {error}");
@@ -4036,7 +4170,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
                 mcp_runtime.as_mut(),
             )
             .await;
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             if let Err(error) = cli_admission.finish(outcome.is_ok()) {
                 eprintln!("Cannot save the terminal state of CLI input: {error}");
                 return ExitCode::FAILURE;
@@ -4045,7 +4179,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
             // lease excludes, as in the TUI.
             #[cfg(target_os = "macos")]
             drop(_environment_turn);
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             drop(_project_activity);
             #[cfg(unix)]
             if let Some(rewind) = headless_rewind
@@ -4251,6 +4385,7 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
 }
 
 /// 隔離read専用。要求と応答を有界にし、失敗本文をstderrへ出さない。
+#[cfg(not(windows))]
 fn run_confined_read() -> ExitCode {
     use std::io::Write;
     let reply = polaris_core::agent::serve_confined_read(std::io::stdin().lock());
@@ -4261,6 +4396,7 @@ fn run_confined_read() -> ExitCode {
 }
 
 /// Entry point for one confined JSON mutation.
+#[cfg(not(windows))]
 fn run_confined_apply() -> ExitCode {
     use std::io::Read;
 

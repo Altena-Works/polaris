@@ -247,7 +247,7 @@ fn read_with_protection(
 
 /// A Windows session cannot be selected through unsupported rewind metadata.
 /// Repeat immediately before opening a picked candidate, not only when listing.
-pub(crate) fn validate_v2_directory(path: &Path) -> io::Result<()> {
+pub fn validate_v2_directory(path: &Path) -> io::Result<()> {
     protected(|protection| validate_v2_with_protection(path, protection))
 }
 

@@ -1,6 +1,6 @@
 //! Credential initialization follows argument validation and retained entry
 //! admission. Static and unsupported commands must not create an auth root.
-use crate::Command;
+use crate::{Args, Command, WebSearchArg};
 use polaris_auth::AuthError;
 
 pub(super) fn prepare(command: Option<&Command>) -> Result<(), AuthError> {
@@ -11,6 +11,48 @@ pub(super) fn prepare(command: Option<&Command>) -> Result<(), AuthError> {
 /// protected continuation reads or credentials. Provider setup revalidates it.
 pub(super) fn initialize_native() -> Result<(), AuthError> {
     polaris_auth::windows_store::initialize(verify_entry)
+}
+
+pub(super) fn reject_legacy_helper(args: &Args) -> Result<(), String> {
+    if args.confined_read || args.confined_apply {
+        return Err(
+            "Legacy confined helper flags are not available on Windows. Nothing was started."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_turn(args: &Args) -> Result<(), String> {
+    prepare_turn_with(args, initialize_native)
+}
+
+fn prepare_turn_with(
+    args: &Args,
+    initialize: impl FnOnce() -> Result<(), AuthError>,
+) -> Result<(), String> {
+    reject_legacy_helper(args)?;
+    if args.command.is_some() {
+        return Err("A subcommand cannot enter the ordinary Windows turn".into());
+    }
+    if args.web_search != WebSearchArg::Disabled {
+        return Err("Web search capability is unverified".into());
+    }
+    args.validate_tool_memory()?;
+    for id in [args.resume.as_deref(), args.fork.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if !crate::valid_legacy_session_id(id) {
+            return Err("Invalid saved session ID".into());
+        }
+    }
+    initialize().map_err(|error| error.to_string())
+}
+
+pub(super) fn has_legacy_credentials() -> Result<bool, AuthError> {
+    let path = polaris_auth::store::default_path()?;
+    Ok(polaris_auth::store::credential_identity(&path)?.is_some())
 }
 
 fn verify_entry() -> Result<(), AuthError> {
@@ -35,6 +77,107 @@ mod tests {
     use super::*;
     use crate::Args;
     use clap::Parser;
+
+    #[test]
+    fn windows_auth_turn_rejects_arguments_before_storage_initialization() {
+        for tail in [
+            vec!["--confined-read"],
+            vec!["--confined-apply"],
+            vec!["--confined-read", "account", "list"],
+            vec!["--web-search", "live"],
+            vec!["login"],
+            vec!["--resume", "../fixture"],
+            vec!["--fork", "C:\\fixture"],
+        ] {
+            let args = Args::try_parse_from(std::iter::once("polaris").chain(tail)).unwrap();
+            assert!(
+                prepare_turn_with(&args, || panic!(
+                    "invalid arguments cannot create auth storage"
+                ))
+                .is_err()
+            );
+        }
+        let args = Args::try_parse_from(["polaris", "-p", "fixture"]).unwrap();
+        let mut calls = 0;
+        prepare_turn_with(&args, || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert!(prepare_turn_with(&args, || Err(AuthError::Protection)).is_err());
+    }
+
+    #[test]
+    fn windows_auth_turn_invalid_session_ids_do_not_reach_protected_reads() {
+        for id in [
+            "",
+            ".",
+            "..",
+            "../fixture",
+            "..\\fixture",
+            "C:\\fixture",
+            "a:b",
+            "日本語",
+        ] {
+            assert_eq!(
+                crate::validate_windows_continuation(std::path::Path::new(r"D:\fixture"), id)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_auth_native_turn_without_entry_starts_nothing() {
+        const CHILD: &str = "POLARIS_TEST_NATIVE_TURN_WITHOUT_ENTRY";
+        if std::env::var_os(CHILD).is_none() {
+            use std::os::windows::process::CommandExt;
+            let fixture = tempfile::tempdir_in(
+                std::env::var_os("POLARIS_WINDOWS_STORAGE_TEST_ROOT")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir),
+            )
+            .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "windows_auth::tests::windows_auth_native_turn_without_entry_starts_nothing",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("POLARIS_DATA_DIR", fixture.path().join("not-created"))
+                .env("POLARIS_PROVIDER", "openai")
+                .env("POLARIS_API_KEY", "synthetic-unusable-fixture-key")
+                .env("POLARIS_BASE_URL", "http://127.0.0.1:9")
+                .creation_flags(0x08000000)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 0);
+            return;
+        }
+        let args = Args::try_parse_from(["polaris", "-p", "fixture"]).unwrap();
+        assert_eq!(
+            prepare_turn(&args).unwrap_err(),
+            AuthError::Protection.to_string()
+        );
+        assert_eq!(
+            crate::run_native_turn(args, None).await,
+            std::process::ExitCode::FAILURE
+        );
+        let cwd = std::env::current_dir().unwrap();
+        let state =
+            std::path::PathBuf::from(std::env::var_os("POLARIS_DATA_DIR").unwrap()).join("state");
+        assert!(crate::windows_session::begin_activity(&cwd, &state).is_err());
+        assert!(!std::path::PathBuf::from(std::env::var_os("POLARIS_DATA_DIR").unwrap()).exists());
+    }
 
     #[test]
     fn windows_auth_only_credential_commands_initialize() {

@@ -33,6 +33,11 @@ mod windows_terminal_guard_tests;
 mod windows_workspace;
 #[cfg(windows)]
 pub use windows_read_only::run_windows_read_only;
+/// The CLI and TUI admission journals share this fixed private namespace.
+#[cfg(windows)]
+pub fn prepare_windows_admission_directory(state: &Path) -> Result<PathBuf, String> {
+    windows_workspace::ensure_private_directory(&state.join("tui-admissions-v1"))
+}
 #[cfg(any(unix, windows))]
 mod instruction_commands;
 #[cfg(any(unix, windows))]
@@ -1232,11 +1237,6 @@ fn ensure_private_directory(path: &Path) -> Result<PathBuf, String> {
     fs::canonicalize(path).map_err(|error| error.to_string())
 }
 
-#[cfg(windows)]
-fn ensure_private_directory(path: &Path) -> Result<PathBuf, String> {
-    windows_workspace::ensure_private_directory(path)
-}
-
 #[cfg(any(unix, windows))]
 fn open_tui_admission_owner(
     state_dir: &Path,
@@ -1248,6 +1248,9 @@ fn open_tui_admission_owner(
     ),
     String,
 > {
+    #[cfg(windows)]
+    let root = prepare_windows_admission_directory(state_dir)?;
+    #[cfg(unix)]
     let root = ensure_private_directory(&state_dir.join("tui-admissions-v1"))?;
     polaris_core::desktop_store::SessionManagerStore::open_family_owned(&root, current)
         .map_err(|error| error.to_string())

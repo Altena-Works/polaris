@@ -53,6 +53,12 @@ impl HostHelperGuard for StagedHelper {
     }
 }
 impl StagedHelper {
+    /// Diagnostic/dispatch spelling of the retained, verified helper image.
+    /// This path alone never supplies a grant or launch authority.
+    pub fn helper_path(&self) -> &Path {
+        self.image.path()
+    }
+
     pub fn prepare_current(
         entry: Arc<WindowsLegacyEntryKernel>,
         root: WindowsPinnedDirectory,

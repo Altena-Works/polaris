@@ -13,7 +13,7 @@ use crate::persist;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::validate_v2_directory as validate_windows_v2_directory;
+pub use windows::validate_v2_directory as validate_windows_v2_directory;
 
 const PREVIEW_CHARS: usize = 60;
 
@@ -620,9 +620,9 @@ pub fn grouped(mut summaries: Vec<SessionSummary>, current_cwd: &str) -> Vec<Dir
 }
 
 #[cfg(windows)]
-pub(crate) fn read_windows_legacy_session(
-    path: &Path,
-) -> std::io::Result<polaris_core::session::Session> {
+/// Exact CLI/TUI legacy selection through the bounded native reader. Never
+/// imports or repairs the stored JSONL file.
+pub fn read_windows_legacy_session(path: &Path) -> std::io::Result<polaris_core::session::Session> {
     let limits = SessionListLimits::default();
     let bytes =
         read_bounded_session_file(path, limits.max_file_bytes, &mut 0, limits.max_file_bytes)?;
