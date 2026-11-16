@@ -729,7 +729,7 @@ pub async fn run_registered(
     api_key_path: &Path,
     decider: &DeciderSetup,
 ) -> Result<Outcome, OnboardingError> {
-    if cfg!(not(unix)) {
+    if cfg!(not(any(unix, windows))) {
         return Err(OnboardingError::Auth(
             "protected account storage is unavailable".into(),
         ));
@@ -748,7 +748,7 @@ pub(crate) fn render_registered_wait(frame: &mut Frame) {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn register(
     owner: &std::sync::Arc<polaris_auth::accounts::owner::AccountOwner>,
     terminal: &mut crate::terminal::DefaultTerminal,
@@ -777,7 +777,7 @@ async fn register(
         })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 async fn register(
     _owner: &std::sync::Arc<polaris_auth::accounts::owner::AccountOwner>,
     _terminal: &mut crate::terminal::DefaultTerminal,
