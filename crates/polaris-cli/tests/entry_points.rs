@@ -154,3 +154,24 @@ fn spare_quota_is_refused_for_the_reason_that_actually_applies() {
     );
     assert!(!text.contains("permits cleanup"), "{text}");
 }
+
+/// Windows reserves 1 MiB for the main thread; macOS and Linux give 8 MiB.
+/// The CLI's main future outgrows 1 MiB in a debug build, so the binary
+/// must reserve the same as Unix or it dies before reading its arguments.
+/// An entry refusal (as under an AppContainer token) is still a clean exit.
+#[test]
+#[cfg(windows)]
+fn windows_the_binary_starts_without_overflowing_the_main_stack() {
+    const STATUS_STACK_OVERFLOW: i32 = 0xC000_00FD_u32 as i32;
+    let output = product_binary::command()
+        .arg("--version")
+        .output()
+        .expect("the binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("has overflowed its stack"), "{stderr}");
+    assert_ne!(
+        output.status.code(),
+        Some(STATUS_STACK_OVERFLOW),
+        "{stderr}"
+    );
+}

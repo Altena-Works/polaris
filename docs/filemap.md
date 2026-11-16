@@ -122,6 +122,7 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 ## `crates/polaris-cli`
 
 - `Cargo.toml` — manifest for the polaris-cli crate
+- `build.rs` — Windows reserves 1 MiB for the main thread; macOS and Linux give 8 MiB.
 
 ## `crates/polaris-cli/examples`
 
