@@ -238,7 +238,7 @@ pub fn last_agent_message_text(session: &polaris_core::session::Session) -> Opti
 /// with the actual clipboard write injected so tests can exercise the
 /// "nothing to copy" / "copied" / "can't copy" status text without ever
 /// touching a real tty. Production callers pass `copy_to_clipboard` itself.
-#[cfg(any(test, not(unix)))]
+#[cfg(any(test, not(any(unix, windows))))]
 pub fn copy_last_reply_with(
     session: &polaris_core::session::Session,
     copy_fn: impl FnOnce(&str) -> Result<(), String>,

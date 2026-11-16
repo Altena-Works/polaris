@@ -1,18 +1,27 @@
 //! User-triggered local actions share the project lease and management journal.
-use crate::{account, approver::KeyReader, slash::Action};
-use polaris_core::{management_effect::*, rewind_workspace::WorkspaceOwner, session::Session};
+use crate::{
+    approver::KeyReader, draft::WorkspaceOwner, management_confirmation::confirm, slash::Action,
+};
+use polaris_core::{management_effect::*, session::Session};
 use ratatui::{Terminal, backend::Backend, text::Line};
+use std::{cell::RefCell, path::Path};
+#[cfg(unix)]
 use std::{
-    cell::RefCell,
     fs::File,
     io::{Read, Seek, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
+#[cfg(windows)]
+#[path = "local_actions/windows_file.rs"]
+mod windows_file;
+#[cfg(windows)]
+use windows_file::destination;
 
+#[cfg(unix)]
 fn destination(path: &Path) -> Result<PathBuf, String> {
     if path.as_os_str().len() > 4096 {
         return Err("Storage path is too long".into());
@@ -42,6 +51,7 @@ fn destination(path: &Path) -> Result<PathBuf, String> {
     })
     .map_err(|_| "Cannot verify authentication protection".to_string())?
 }
+#[cfg(unix)]
 fn write_new(path: &Path, body: &str) -> Result<(), String> {
     polaris_auth::protection::with_protected_paths(|protected| {
         let parent = path
@@ -179,7 +189,12 @@ pub(crate) fn handle_with_selection<B: Backend, R: KeyReader>(
                 cwd.join(request)
             };
             let target = destination(&path)?;
-            let permission = if target.starts_with(workspace.project_root()) {
+            #[cfg(unix)]
+            let in_project = target.starts_with(workspace.project_root());
+            // Windows uses the retained parent identity below, before confirmation.
+            #[cfg(windows)]
+            let in_project = false;
+            let permission = if in_project {
                 ManagementPermissionScopeV1::Project
             } else {
                 ManagementPermissionScopeV1::System
@@ -217,7 +232,22 @@ pub(crate) fn handle_with_selection<B: Backend, R: KeyReader>(
     {
         return Err("The destination already exists. Specify a different name".into());
     }
+    #[cfg(windows)]
+    let held_destination = target
+        .as_ref()
+        .map(|path| windows_file::hold_destination(path))
+        .transpose()?;
+    #[cfg(windows)]
+    let permission = match (&held_destination, action) {
+        (Some(target), Action::Export(_))
+            if target.is_within_project(workspace.project_root())? =>
+        {
+            ManagementPermissionScopeV1::Project
+        }
+        _ => permission,
+    };
     let lease = workspace.try_mutation().map_err(|e| e.to_string())?;
+    #[cfg(unix)]
     workspace
         .require_quiescent_with_lease(&lease)
         .map_err(|e| e.to_string())?;
@@ -238,13 +268,22 @@ pub(crate) fn handle_with_selection<B: Backend, R: KeyReader>(
             body.as_ref().expect("body").len()
         ),
     };
-    let payload = serde_json::to_vec(&(
+    let payload_fields = (
         inventory,
         &before.state.session_id,
         before.state.generation,
         &target,
         body.as_ref()
             .map(|body| ManagementEffectHashV1::digest(body.as_bytes())),
+    );
+    #[cfg(unix)]
+    let payload = serde_json::to_vec(&payload_fields).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let payload = serde_json::to_vec(&(
+        payload_fields,
+        held_destination
+            .as_ref()
+            .map(|target| target.parent_identity()),
     ))
     .map_err(|e| e.to_string())?;
     let outcome = effects
@@ -276,7 +315,7 @@ pub(crate) fn handle_with_selection<B: Backend, R: KeyReader>(
     // clipboard payload. Other management actions still use their confirmation.
     let selection_copy = matches!(action, Action::Copy) && selected.is_some();
     if !selection_copy
-        && !account::confirm(
+        && !confirm(
             terminal,
             reader,
             inventory,
@@ -301,10 +340,16 @@ pub(crate) fn handle_with_selection<B: Backend, R: KeyReader>(
         .map_err(|e| e.to_string())?;
     let result = match action {
         Action::Copy => copy(body.as_deref().expect("reply")),
+        #[cfg(unix)]
         _ => write_new(
             target.as_ref().expect("target"),
             body.as_deref().expect("body"),
         ),
+        #[cfg(windows)]
+        _ => held_destination
+            .as_ref()
+            .expect("file target")
+            .write_new(body.as_deref().expect("body")),
     };
     if let Err(error) = result {
         effects
@@ -330,7 +375,7 @@ pub(crate) fn handle_with_selection<B: Backend, R: KeyReader>(
     ))])
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod selection_copy_tests {
     use super::*;
     use polaris_core::conversation_state::HistoryMode;
@@ -414,7 +459,7 @@ mod selection_copy_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use polaris_core::{conversation_state::HistoryMode, session_store::PersistedSession};

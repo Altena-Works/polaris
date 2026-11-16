@@ -580,6 +580,25 @@ mod windows {
             Ok(same)
         }
 
+        /// Compare the retained native directory chain, including this node.
+        /// Names and Windows case folding do not establish ancestry.
+        pub fn is_within_directory(&self, ancestor: &Self) -> Result<bool, AuthError> {
+            self.revalidate()?;
+            ancestor.revalidate()?;
+            let mut current = Some(self);
+            let mut found = false;
+            while let Some(directory) = current {
+                if directory.identity() == ancestor.identity() {
+                    found = true;
+                    break;
+                }
+                current = directory.0.parent.as_ref();
+            }
+            self.revalidate()?;
+            ancestor.revalidate()?;
+            Ok(found)
+        }
+
         pub fn revalidate(&self) -> Result<(), AuthError> {
             if let Some(parent) = &self.0.parent {
                 parent.revalidate()?;

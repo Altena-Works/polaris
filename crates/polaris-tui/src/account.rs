@@ -16,33 +16,7 @@ pub trait BindingControl: Send + Sync {
     fn bind(&self, registration: &str) -> Result<String, String>;
 }
 
-pub(crate) fn confirm<B: Backend, R: KeyReader>(
-    terminal: &RefCell<Terminal<B>>,
-    reader: &mut R,
-    operation: &str,
-    target: &str,
-    detail: &str,
-) -> bool {
-    loop {
-        let mut ready = false;
-        if terminal
-            .borrow_mut()
-            .draw(|frame| {
-                ready = render::render_management_confirmation(frame, operation, target, detail);
-            })
-            .is_err()
-        {
-            return false;
-        }
-        match reader.read_key() {
-            Ok(ratatui::crossterm::event::KeyCode::Esc) | Err(_) => return false,
-            Ok(ratatui::crossterm::event::KeyCode::Char('y')) => {
-                return ready;
-            }
-            _ => {}
-        }
-    }
-}
+pub(crate) use crate::management_confirmation::confirm;
 
 pub(crate) async fn handle<B: Backend, R: KeyReader>(
     request: &str,

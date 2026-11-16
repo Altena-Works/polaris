@@ -31,8 +31,10 @@ mod windows_workspace;
 pub use windows_read_only::run_windows_read_only;
 #[cfg(unix)]
 mod instruction_commands;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod local_actions;
+#[cfg(any(unix, windows))]
+mod management_confirmation;
 #[cfg(unix)]
 mod mcp_commands;
 mod memory;
@@ -3782,7 +3784,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
     let mut refresh_saved_settings = true;
     #[cfg(any(unix, windows))]
     let mut draft_autosave = draft::DraftAutosave::new();
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut last_submission_was_local = false;
     // Set when the open conversation's own provider or model cannot be served
     // here: the line saying what it needs. Nothing is sent while it is set,
@@ -4290,7 +4292,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                                     render::wrap_history_lines(&conversation_view.history, width);
                                 let text = selection::extract_text(&wrapped, sel);
                                 if !text.is_empty() {
-                                    #[cfg(unix)]
+                                    #[cfg(any(unix, windows))]
                                     {
                                         status = match local_actions::handle_with_selection(
                                             &slash::Action::Copy,
@@ -4314,7 +4316,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                                             Err(error) => Status::Error(error),
                                         };
                                     }
-                                    #[cfg(not(unix))]
+                                    #[cfg(not(any(unix, windows)))]
                                     {
                                         status = Status::Notice(apply_selection_copy(
                                             &text,
@@ -4518,7 +4520,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                         status = Status::Error(error.into());
                         continue;
                     }
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     {
                         last_submission_was_local = true;
                     }
@@ -4574,7 +4576,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                         continue;
                     }
                     match action {
-                        #[cfg(unix)]
+                        #[cfg(any(unix, windows))]
                         slash::Action::Init | slash::Action::Export(_) => {
                             let operation = &action;
                             let result = local_actions::handle(
@@ -5059,7 +5061,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                 status = Status::Error(error.into());
                 continue;
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 status = match local_actions::handle(
                     &slash::Action::Copy,
@@ -5082,7 +5084,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                     Err(error) => Status::Error(error),
                 };
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 status = Status::Notice(clipboard::copy_last_reply_with(
                     &session,
@@ -5105,7 +5107,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
             };
             let typed = match action {
                 InputAction::Continue => {
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     {
                         last_submission_was_local = false;
                     }
@@ -5134,7 +5136,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                     continue;
                 }
                 InputAction::Submit(mut text) => {
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     {
                         last_submission_was_local = text.trim_start().starts_with('/');
                     }
@@ -5241,7 +5243,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
                 continue;
             }
             match parsed_action {
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 Some(slash::Action::Init | slash::Action::Export(_)) => {
                     let operation = &parsed_action.as_ref().expect("local action");
                     let result = local_actions::handle(
@@ -7460,7 +7462,7 @@ pub async fn run(mut args: RunArgs<'_>) -> ExitCode {
         }
     };
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let exit_code = if session.persistence.is_some() && !last_submission_was_local {
         match draft::save(
             &session,
