@@ -3467,6 +3467,16 @@ mod tests {
                 .any(|system| system.contains("## Optional skill catalog")),
             "a child without the skill capability received an optional catalog"
         );
+        // Request economy M2: the batching line is the root's alone
+        // (`prompt::the_root_prompt_carries_the_batching_line` is the pair).
+        let systems = provider.systems.lock().expect("lock");
+        assert!(!systems.is_empty());
+        assert!(
+            systems
+                .iter()
+                .all(|system| !system.contains(crate::prompt::BATCH_LINE.trim_end())),
+            "a child received the root's batching line: {systems:?}"
+        );
     }
 
     #[tokio::test]

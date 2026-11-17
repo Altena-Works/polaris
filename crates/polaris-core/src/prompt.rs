@@ -41,8 +41,14 @@ pub(crate) const BATCH_LINE: &str = "- Batch independent reads and searches in o
 
 /// The root rules: `SYSTEM_PROMPT` and, unless switched off, `BATCH_LINE`.
 pub(crate) fn root_prompt() -> String {
+    root_prompt_with(!polaris_tools::economy::disabled(
+        polaris_tools::economy::BATCH_GUIDANCE,
+    ))
+}
+
+fn root_prompt_with(batch: bool) -> String {
     let mut s = String::from(SYSTEM_PROMPT);
-    if !polaris_tools::economy::disabled(polaris_tools::economy::BATCH_GUIDANCE) {
+    if batch {
         s.push_str(BATCH_LINE);
     }
     s
@@ -369,6 +375,9 @@ mod tests {
         assert!(BATCH_LINE.ends_with('\n') && BATCH_LINE.matches('\n').count() == 1);
         let system = build_system(Profile::Default, "", "");
         assert!(system.contains(BATCH_LINE), "{system}");
+        // `POLARIS_ECONOMY_DISABLE=batch-guidance` leaves the rules as they were.
+        assert_eq!(root_prompt_with(true), root);
+        assert_eq!(root_prompt_with(false), SYSTEM_PROMPT);
     }
 
     #[test]
