@@ -1759,6 +1759,7 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `isolated_read.rs` — OS隔離されたhelper内でのみ本文を読む。親側の直読fallbackは用意しない。
 - `lib.rs` — polaris's built-in tools. The always-on tool set never exceeds 6 tools.
 - `native_mount.rs` — Native mount identity of an actual open descriptor, never an authorization.
+- `outline.rs` — `read` with `mode=outline` (request economy M3, 2026-11-17): the structure
 - `path_policy.rs` — Decides which paths reading is denied on. Leans toward avoiding missed
 - `predicate.rs` — Predicts ahead of time whether a write will be denied.
 - `read.rs` — read tool. Line numbers are attached to the output so the model can

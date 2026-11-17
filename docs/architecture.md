@@ -75,9 +75,9 @@ crate 14件、依存 46件。名前の`polaris-`は省いた。開発用の依�
 呼び出し側 31件。
 
 - `crates/polaris-cli/src/agents_wrap.rs:38`
-- `crates/polaris-core/src/agent.rs:1847`
-- `crates/polaris-core/src/agent.rs:1889`
-- `crates/polaris-core/src/agent.rs:1892`
+- `crates/polaris-core/src/agent.rs:1861`
+- `crates/polaris-core/src/agent.rs:1903`
+- `crates/polaris-core/src/agent.rs:1906`
 - `crates/polaris-core/src/agent/skill_catalog.rs:45`
 - `crates/polaris-core/src/audit/arbitration.rs:76`
 - `crates/polaris-core/src/audit/arbitration.rs:77`

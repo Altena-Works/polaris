@@ -150,6 +150,8 @@ cargo build --release
 #### `POLARIS_ECONOMY_DISABLE`（要求数の削減を個別に止める）
 要求数を減らす改良は既定で有効です。測定や切り戻しのために、止めたい項目をカンマ区切りで指定します。
 - `edit-excerpt`：`edit` の結果に、変更した行と前後3行を行番号付きで添える機能を止めます。添える量は最大60行かつ3KBで、長い行は行の中で切り、`(excerpt ends: …)` のように止まった位置だけを示します。`read` が拒否するパス（その先へのリンクを含む）と、隔離した読み取りの環境では添えません。
+- `batch-guidance`：root の指示文の「Batch independent reads and searches in one response; keep a change apart from checks that depend on it.」の1行を外します。1回の応答の中の呼び出しは順に実行され、途中で失敗しても止まらないため、変更とそれに依存する確認は分けるよう求めています。下位エージェントの指示文には、もとから入りません。
+- `outline`：`read` の `mode` を外し、説明を2026-11-17より前の文に戻します。`mode=outline` は、ファイルの中身ではなく構造だけを返します（コードは定義の行と行番号、md は見出し、json は上位のキーと型、yaml/toml は上位のキーの行、csv/tsv は見出しと行数、そのほかは行数と大きさだけ）。受付は通常の `read` と同じで、拒否されるパスはそのまま拒否されます。上限（`MAX_READ_BYTES`）を超えるファイルは、中身を読まずに大きさだけを返します。フォルダは通常の一覧を返します。隔離した読み取りの環境では使えず、`mode=full` を勧める文を返します。
 - `skill-wording`：同梱の skill `smallest-change` の目録の説明を、2026-11-17 より前の命令形の文（「Use before writing non-trivial code: …」）に戻します。今の文は命令形でも量化語入りでもないため、どの skill 検索でも先頭に出る扱い（near-universal）から外れています。本文は変わりません。
 
 #### `POLARIS_TOOL_ECONOMY`（ツールの往復削減）

@@ -388,10 +388,13 @@ mod tests {
         // batching line (+21), shorter write/edit descriptions (-11), and on
         // Windows "separate commands with `;`" in the bash schema (+6). The
         // measured worst case is 814 on Windows, under the 990 limit.
+        // 709 (Windows 723) since 2026-11-17, request economy M3: read's
+        // `mode` (+14) and the reading order in its description (+9).
+        // Measured worst case 837 on Windows.
         #[cfg(windows)]
-        const PINNED: usize = 700;
+        const PINNED: usize = 723;
         #[cfg(not(windows))]
-        const PINNED: usize = 686;
+        const PINNED: usize = 709;
         let n = crate::prompt::assemble_always_on("", "", &[]).tokens();
         assert_eq!(
             n, PINNED,
@@ -428,11 +431,12 @@ mod tests {
         // 1,092 since 2026-10-27: the same sentence, 14 tokens.
         // 1,099 since 2026-10-28: the read description (+7, see above).
         // Windows: the PowerShell bash schema (+8, R7).
-        // 1,109 (Windows 1,123) since 2026-11-17: the always-on change above.
+        // 1,132 (Windows 1,146) since 2026-11-17: the always-on changes
+        // above (M2, then M3).
         #[cfg(windows)]
-        const PINNED: usize = 1123;
+        const PINNED: usize = 1146;
         #[cfg(not(windows))]
-        const PINNED: usize = 1109;
+        const PINNED: usize = 1132;
         let mut tools = polaris_tools::all_specs();
         tools.push(polaris_tools::mcp_setup_spec());
         tools.push(polaris_tools::setting_spec());
@@ -818,13 +822,14 @@ mod phase_tools {
         // Windows: the PowerShell bash schema (+8, R7).
         // Request economy M2 (2026-11-17): +21 for the root batching line in
         // every phase, -11 for write/edit, +6 for the Windows bash schema.
-        assert_eq!(all, if cfg!(windows) { 700 } else { 686 });
+        // M3: +23 wherever `read` is offered.
+        assert_eq!(all, if cfg!(windows) { 723 } else { 709 });
         assert_eq!(
             kept(&["read", "bash", "skill"]),
-            if cfg!(windows) { 438 } else { 424 },
+            if cfg!(windows) { 461 } else { 447 },
             "review"
         );
-        assert_eq!(kept(&["read", "skill"]), 358, "brainstorm");
+        assert_eq!(kept(&["read", "skill"]), 381, "brainstorm");
 
         // Only an authorized Implement phase may expose mutation tools. The
         // runtime gate still checks the current contract at dispatch time.

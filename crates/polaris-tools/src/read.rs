@@ -84,14 +84,33 @@ pub(crate) fn read_isolated(
     read_impl(path, offset, limit, Some(budget), true)
 }
 
-fn read_impl(
-    path: &Path,
-    offset: usize,
-    limit: usize,
-    budget: Option<usize>,
-    bounded: bool,
-) -> Result<String, ToolError> {
-    let output_cap = budget.unwrap_or(MAX_READ_OUTPUT_BYTES);
+/// `read` with `mode=outline` (request economy M3): the same admission as a
+/// full read, then only the file's structure (`crate::outline`). A
+/// directory is listed exactly as with a full read; a file past
+/// `MAX_READ_BYTES` is reported by its size without being read.
+pub fn outline(path: &Path) -> Result<String, ToolError> {
+    match admit(path, false) {
+        Ok(Admitted::Text(body)) => Ok(crate::outline::render(path, &body)),
+        // As a full read lists it, honoring `POLARIS_READ_OUTPUT_BYTES`.
+        Ok(Admitted::Directory) => read(path, 0, DEFAULT_LIMIT),
+        Err(ToolError::TooLarge { actual, limit, .. }) => Ok(format!(
+            "{}\n({actual} bytes, over the {limit} byte read limit; not outlined)\n",
+            crate::outline::HEADER
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+/// What a path admitted for reading turned out to be.
+enum Admitted {
+    Directory,
+    Text(String),
+}
+
+/// The admission every read goes through: the protected-path denial (also
+/// for a link's target), Windows spelling, the type and size from metadata
+/// before any content is read, then the body itself.
+fn admit(path: &Path, bounded: bool) -> Result<Admitted, ToolError> {
     if path_policy::is_denied(path) {
         return Err(ToolError::PathDenied(path.display().to_string()));
     }
@@ -116,7 +135,7 @@ fn read_impl(
     // regular file without reading any of its content if it's over the cap.
     let meta = std::fs::metadata(path).map_err(missing_path_error)?;
     if meta.is_dir() {
-        return read_directory(path, offset, limit, output_cap);
+        return Ok(Admitted::Directory);
     }
     if !meta.is_file() {
         return Err(ToolError::NotAFile(path.display().to_string()));
@@ -139,6 +158,21 @@ fn read_impl(
         crate::isolated_read::bounded_text(path, MAX_READ_BYTES)?
     } else {
         std::fs::read_to_string(path)?
+    };
+    Ok(Admitted::Text(body))
+}
+
+fn read_impl(
+    path: &Path,
+    offset: usize,
+    limit: usize,
+    budget: Option<usize>,
+    bounded: bool,
+) -> Result<String, ToolError> {
+    let output_cap = budget.unwrap_or(MAX_READ_OUTPUT_BYTES);
+    let body = match admit(path, bounded)? {
+        Admitted::Directory => return read_directory(path, offset, limit, output_cap),
+        Admitted::Text(body) => body,
     };
 
     // An empty file, limit=0, and an offset past the total line count are
@@ -994,5 +1028,99 @@ mod tests {
             super::windows_admission::read_opened(&plain, MAX_READ_BYTES).unwrap(),
             "ok\n"
         );
+    }
+
+    // Request economy M3: `mode=outline` goes through the same admission as
+    // a full read and only renders the result differently.
+
+    #[test]
+    fn outline_shows_the_structure_and_not_the_body() {
+        let dir = tempfile::tempdir().expect("can't create temp dir");
+        let path = dir.path().join("store.py");
+        std::fs::write(
+            &path,
+            "class Store:\n    def get(self):\n        return SECRET_BODY\n",
+        )
+        .unwrap();
+        let out = outline(&path).unwrap();
+        assert!(out.starts_with(crate::outline::HEADER), "{out}");
+        assert!(
+            out.contains("1\tclass Store:\n2\t    def get(self):\n"),
+            "{out}"
+        );
+        assert!(!out.contains("SECRET_BODY"), "{out}");
+    }
+
+    #[test]
+    fn outline_refuses_what_a_full_read_refuses() {
+        let denied = Path::new("/home/u/.ssh/id_rsa");
+        assert!(matches!(outline(denied), Err(ToolError::PathDenied(_))));
+        let dir = tempfile::tempdir().expect("can't create temp dir");
+        let blob = dir.path().join("blob.py");
+        std::fs::write(&blob, [0xff_u8, 0xfe, 0x00, 0x80]).unwrap();
+        assert!(read(&blob, 0, 10).is_err());
+        assert!(
+            outline(&blob).is_err(),
+            "a binary file must fail as it does for full"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn outline_refuses_a_symlink_to_a_denied_target() {
+        let dir = tempfile::tempdir().expect("can't create temp dir");
+        let ssh_dir = dir.path().join(".ssh");
+        std::fs::create_dir(&ssh_dir).unwrap();
+        let target = ssh_dir.join("id_rsa.py");
+        std::fs::write(&target, "def leaked():\n    pass\n").unwrap();
+        let link = dir.path().join("notes.py");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(outline(&link), Err(ToolError::PathDenied(_))));
+    }
+
+    #[test]
+    fn outline_of_a_file_over_the_ceiling_reports_its_size_without_reading() {
+        let dir = tempfile::tempdir().expect("can't create temp dir");
+        let path = dir.path().join("huge.py");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_READ_BYTES + 1).unwrap();
+        let out = outline(&path).unwrap();
+        assert!(out.starts_with(crate::outline::HEADER), "{out}");
+        let size = format!(
+            "({} bytes, over the {MAX_READ_BYTES} byte read limit",
+            MAX_READ_BYTES + 1
+        );
+        assert!(out.contains(&size), "{out}");
+    }
+
+    #[test]
+    fn outline_of_a_directory_is_the_ordinary_listing() {
+        let dir = tempfile::tempdir().expect("can't create temp dir");
+        std::fs::write(dir.path().join("plain.txt"), "x\n").unwrap();
+        let listed = outline(dir.path()).unwrap();
+        assert!(listed.contains("plain.txt"), "{listed}");
+        assert_eq!(listed, read(dir.path(), 0, DEFAULT_LIMIT).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn outline_denies_windows_alias_spellings() {
+        let dir = tempfile::tempdir().expect("can't create temp directory");
+        let file = dir.path().join("plain.py");
+        std::fs::write(&file, "def f():\n    pass\n").unwrap();
+        assert!(outline(&file).unwrap().contains("1\tdef f():"));
+        let base = dir.path().display().to_string();
+        for spelled in [
+            format!(r"{base}\plain.py."),
+            format!(r"{base}\plain.py:stream"),
+            format!(r"{base}\CON"),
+            format!(r"\\?\{base}\plain.py"),
+        ] {
+            let err = outline(Path::new(&spelled)).unwrap_err();
+            assert!(
+                matches!(err, ToolError::PathDenied(_)),
+                "{spelled}: {err:?}"
+            );
+        }
     }
 }

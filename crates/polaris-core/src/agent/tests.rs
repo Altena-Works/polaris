@@ -172,6 +172,82 @@ async fn isolated_read_dispatch_never_falls_back_to_parent() {
         }
     }
 }
+
+/// Request economy M3: `mode` picks full or outline; the isolated path
+/// refuses outline and points to full instead of creating a new request.
+#[tokio::test]
+async fn read_mode_routes_outline_and_the_isolated_path_refuses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.py");
+    std::fs::write(&path, "def get():\n    return BODY_LINE\n").unwrap();
+    let read_with = |mode: &str| polaris_provider::ToolCall {
+        id: "read-mode".into(),
+        name: "read".into(),
+        arguments: serde_json::json!({"path": path, "mode": mode}),
+    };
+    for (isolated, mode) in [
+        (false, "outline"),
+        (false, "full"),
+        (false, "summary"),
+        (true, "outline"),
+    ] {
+        let policy = if isolated {
+            polaris_sandbox::SandboxPolicy::isolated(
+                polaris_sandbox::SandboxMode::ReadOnly,
+                dir.path(),
+                &[],
+            )
+            .unwrap()
+        } else {
+            polaris_sandbox::SandboxPolicy::new(polaris_sandbox::SandboxMode::ReadOnly, &[])
+                .unwrap()
+        };
+        let mut gate = crate::approval::Gate::new(crate::approval::ApprovalPolicy::Never);
+        let mut approver = AutoApprove;
+        let mut ctx = ToolContext {
+            sandbox: &policy,
+            helper: Path::new("/must-not-run"),
+            gate: &mut gate,
+            approver: &mut approver,
+        };
+        let result = dispatch(
+            &read_with(mode),
+            &[],
+            &[],
+            unused_provider_pool(),
+            dummy_audit(&dir),
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1,
+            Default::default(),
+            &mut ctx,
+        )
+        .await;
+        match (isolated, mode) {
+            (false, "outline") => {
+                let out = result.unwrap();
+                assert!(out.starts_with(polaris_tools::outline::HEADER), "{out}");
+                assert!(out.contains("1\tdef get():"), "{out}");
+                assert!(!out.contains("BODY_LINE"), "{out}");
+            }
+            (false, "full") => assert!(result.unwrap().contains("BODY_LINE")),
+            (false, _) => assert!(result.unwrap_err().contains("use mode=full")),
+            (true, _) => {
+                let error = result.unwrap_err();
+                assert!(
+                    error.contains("not available on the isolated read path"),
+                    "{error}"
+                );
+                assert!(error.contains("use mode=full"), "{error}");
+            }
+        }
+    }
+}
 #[tokio::test]
 async fn isolated_read_deadline_signals_owner() {
     let dir = tempfile::tempdir().unwrap();
@@ -1693,6 +1769,38 @@ fn review_read_delegation_requires_the_bundled_reader_and_a_plain_project_file()
     #[cfg(unix)]
     assert!(delegated_review_path(&session, &call(&link)).is_none());
     assert!(delegated_review_path(&session, &call(project.path())).is_none());
+
+    // Request economy M3: an outline is never delegated or counted; an
+    // explicit full read of the same file still is.
+    let with_mode = |mode: &str| ToolCall {
+        id: "read".into(),
+        name: "read".into(),
+        arguments: serde_json::json!({"path": inside, "mode": mode}),
+    };
+    assert!(delegated_review_path(&session, &with_mode("outline")).is_none());
+    assert_eq!(
+        delegated_review_path(&session, &with_mode("full")),
+        Some(inside.canonicalize().unwrap())
+    );
+}
+
+/// Request economy M3: `POLARIS_ECONOMY_DISABLE=outline` makes `outline` an
+/// unknown mode, as the schema no longer offers it.
+#[test]
+fn the_outline_switch_decides_whether_read_accepts_the_mode() {
+    let args = |mode: &str| serde_json::json!({"path": "a.py", "mode": mode});
+    assert_eq!(read_outline(&args("outline"), true), Ok(true));
+    assert_eq!(read_outline(&args("full"), true), Ok(false));
+    assert_eq!(
+        read_outline(&serde_json::json!({"path": "a.py"}), true),
+        Ok(false)
+    );
+    assert!(
+        read_outline(&args("outline"), false)
+            .unwrap_err()
+            .contains("use mode=full")
+    );
+    assert_eq!(read_outline(&args("full"), false), Ok(false));
 }
 
 #[tokio::test]

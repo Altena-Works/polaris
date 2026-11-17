@@ -16,6 +16,7 @@ pub mod entry_kernel;
 pub mod isolated_read;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod native_mount;
+pub mod outline;
 pub mod path_policy;
 pub mod predicate;
 pub mod read;
@@ -298,6 +299,34 @@ and verification either way."
 }
 
 fn read_spec() -> ToolSpec {
+    read_spec_with(!economy::disabled(economy::OUTLINE))
+}
+
+fn read_spec_with(outline: bool) -> ToolSpec {
+    if !outline {
+        return legacy_read_spec();
+    }
+    // Request economy M3 (2026-11-17): the order of reading in one sentence,
+    // with "large" as a number, so a layout question costs an outline
+    // instead of a body that rides in every later request.
+    ToolSpec {
+        name: "read".into(),
+        description: "Read file lines (offset 0-based, default limit 2000) or list directory entries. Over 8 KB: mode=outline first, then full for ranges you change or cite. Past 20 files or 100 KB: file-reader if available.".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "offset": { "type": "integer" },
+                "limit": { "type": "integer" },
+                "mode": { "type": "string", "enum": ["full", "outline"] }
+            },
+            "required": ["path"]
+        }),
+    }
+}
+
+/// `read` as it was before M3; `POLARIS_ECONOMY_DISABLE=outline`.
+fn legacy_read_spec() -> ToolSpec {
     ToolSpec {
         name: "read".into(),
         description: "Read file lines or list direct directory entries before choosing a file; offset 0-based, default limit 2000. Use relevant ranges; prefer file-reader for a folder, several files or a large file when available.".into(),
@@ -463,6 +492,24 @@ mod tests {
             "description should explain directory discovery: {:?}",
             read.description
         );
+    }
+
+    /// Request economy M3: `POLARIS_ECONOMY_DISABLE=outline` restores the
+    /// earlier `read`, without `mode`.
+    #[test]
+    fn the_outline_switch_picks_the_read_schema() {
+        let mode = |spec: &ToolSpec| spec.parameters["properties"]["mode"].clone();
+        let on = read_spec_with(true);
+        assert_eq!(mode(&on)["enum"], serde_json::json!(["full", "outline"]));
+        assert!(
+            on.description.contains("mode=outline"),
+            "{}",
+            on.description
+        );
+        let off = read_spec_with(false);
+        assert!(mode(&off).is_null(), "{:?}", off.parameters);
+        assert!(!off.description.contains("outline"), "{}", off.description);
+        assert_eq!(off.description, legacy_read_spec().description);
     }
 
     #[test]

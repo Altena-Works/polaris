@@ -608,8 +608,22 @@ fn delegates_review_reads(
 /// Resolve a normal project file for delegated reading. URI-backed reads,
 /// directories, symlinks, and paths outside the bound project keep the
 /// existing direct-read path instead of widening the child's authority.
+/// Request economy M3: whether a `read` asks for the outline. Without the
+/// switch the schema has no `mode`, so `outline` is then an unknown mode
+/// like any other.
+fn read_outline(arguments: &serde_json::Value, offered: bool) -> Result<bool, String> {
+    match arguments["mode"].as_str() {
+        None | Some("full") => Ok(false),
+        Some("outline") if offered => Ok(true),
+        Some(other) => Err(format!("unknown mode {other:?}; use mode=full")),
+    }
+}
+
 fn delegated_review_path(session: &Session, call: &polaris_provider::ToolCall) -> Option<PathBuf> {
-    if call.name != "read" {
+    // An outline is small and is what the reading order asks for first;
+    // handing it to a file-reader run would cost a subagent for less than
+    // it reads, and spend one of the direct reads on it.
+    if call.name != "read" || call.arguments["mode"].as_str() == Some("outline") {
         return None;
     }
     let raw = call.arguments["path"].as_str()?;
@@ -3304,7 +3318,20 @@ async fn dispatch_controlled(
                 .as_u64()
                 .map(|n| n as usize)
                 .unwrap_or(polaris_tools::read::DEFAULT_LIMIT);
+            let outline = match read_outline(
+                &call.arguments,
+                !polaris_tools::economy::disabled(polaris_tools::economy::OUTLINE),
+            ) {
+                Ok(outline) => outline,
+                Err(error) => break 'read Err(error),
+            };
             if ctx.sandbox.isolated_boundary().is_some() {
+                if outline {
+                    break 'read Err(
+                        "mode=outline is not available on the isolated read path; use mode=full"
+                            .into(),
+                    );
+                }
                 let budget = match polaris_tools::isolated_read::output_budget() {
                     Ok(budget) => budget,
                     Err(error) => break 'read Err(error),
@@ -3319,6 +3346,8 @@ async fn dispatch_controlled(
                     Ok(polaris_tools::isolated_read::Reply::Text(text)) => Ok(text),
                     _ => Err("isolated read unavailable; no direct-read fallback".into()),
                 }
+            } else if outline {
+                polaris_tools::read::outline(Path::new(path)).map_err(|e| e.to_string())
             } else {
                 let path = Path::new(path);
                 polaris_tools::read::read(path, offset, limit)

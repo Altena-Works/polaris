@@ -408,7 +408,7 @@ Rustの既存Command Line Toolsを使う場合は、起動時に `POLARIS_ENVKIT
 
 | 基本ツール | 役割 | 返す結果の形 |
 | --- | --- | --- |
-| `read` | ファイルの指定行、またはフォルダ直下の項目を読む。 | 行番号付き本文、または `file` / `dir` 等と名前の一覧。存在しないpathや拒否対象は理由を返す。保存結果・会話原文URIの参照にも使う。 |
+| `read` | ファイルの指定行、またはフォルダ直下の項目を読む。`mode=outline` ではファイルの構造だけを読む（既定は `full`）。 | 行番号付き本文、または `file` / `dir` 等と名前の一覧。`outline` は「Structure only (not file contents)…」で始まり、定義・見出し・キーの行と行番号、行数と大きさを返す。存在しないpathや拒否対象は理由を返す。保存結果・会話原文URIの参照にも使う。 |
 | `write` | ファイル全体を書き込む。既存は上書きし、必要な親フォルダを作る。 | `wrote <n> bytes to <path>`、または失敗理由。 |
 | `edit` | 指定した旧文字列が1か所だけ一致するとき置換する。 | `replaced 1 occurrence in <path>` に続けて、`After the edit:` と変更した行の前後（最大60行・3KB）。一致0件・複数件は失敗。抜粋は `POLARIS_ECONOMY_DISABLE=edit-excerpt` で止まる。 |
 | `bash` | sandbox内でshell commandを実行する。 | stdout/stderr、または終了コード・policy・出力を含むエラー。通常32KiBで省略。 |
