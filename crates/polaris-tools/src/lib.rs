@@ -6,6 +6,7 @@ pub mod account_home;
 #[path = "account_home/windows.rs"]
 pub mod account_home;
 pub mod bash;
+pub mod economy;
 pub mod edit;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod entry_kernel;

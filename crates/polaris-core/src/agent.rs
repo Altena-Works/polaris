@@ -3228,11 +3228,19 @@ async fn dispatch(
     .await
 }
 
-/// `POLARIS_TOOL_ECONOMY`, a comma list: `edit` returns the edited lines with
-/// an edit, `dir` adds a directory's small files to its listing. Off unless
-/// named, until measured against runs without them.
+/// `POLARIS_TOOL_ECONOMY`, a comma list: `dir` adds a directory's small files
+/// to its listing. Off unless named, until measured against runs without it.
+/// (`edit` is accepted for compatibility; edit excerpts are on by default
+/// since 2026-11-17, see `edit_excerpt_wanted`.)
 fn tool_economy(item: &str) -> bool {
     std::env::var("POLARIS_TOOL_ECONOMY").is_ok_and(|v| v.split(',').any(|s| s.trim() == item))
+}
+
+/// Spec M1 (2026-11-17): an `edit` returns its edited lines unless switched
+/// off with `POLARIS_ECONOMY_DISABLE=edit-excerpt`; never on the isolated path
+/// and never for a path `read` refuses.
+fn edit_excerpt_wanted(isolated: bool, path: &Path, disabled: bool) -> bool {
+    !disabled && !isolated && !polaris_tools::path_policy::is_denied(path)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3437,9 +3445,11 @@ async fn dispatch_controlled(
                 .await;
             }
             // The same denial rule as the write diff above: never read what `read` refuses.
-            let before = (tool_economy("edit")
-                && ctx.sandbox.isolated_boundary().is_none()
-                && !polaris_tools::path_policy::is_denied(path))
+            let before = edit_excerpt_wanted(
+                ctx.sandbox.isolated_boundary().is_some(),
+                path,
+                polaris_tools::economy::disabled(polaris_tools::economy::EDIT_EXCERPT),
+            )
             .then(|| std::fs::read_to_string(path).ok())
             .flatten();
             let result = polaris_tools::edit::edit(ctx.sandbox, ctx.helper, path, old, new)

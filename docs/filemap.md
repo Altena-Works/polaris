@@ -1753,6 +1753,7 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 
 - `account_home.rs` — Trusted OS account home lookup. Never consults or changes the environment.
 - `bash.rs` — `bash` tool. Runs a command inside a confined `/bin/sh`.
+- `economy.rs` — Request-economy switches (spec 2026-11-17). Each improvement is on by
 - `edit.rs` — `edit` tool. Goes through the same confined path as `write`.
 - `entry_kernel.rs` — Shared entry wire and descriptor primitives for trusted host owners.
 - `isolated_read.rs` — OS隔離されたhelper内でのみ本文を読む。親側の直読fallbackは用意しない。

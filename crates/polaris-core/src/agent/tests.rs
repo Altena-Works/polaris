@@ -10285,3 +10285,23 @@ async fn a_finished_turn_left_in_the_history_without_a_close_is_closed_when_the_
         "{quote}"
     );
 }
+
+/// Spec M1: the edit excerpt is on by default, off when switched off, and
+/// never on the isolated path or for a path `read` refuses.
+#[test]
+fn edit_excerpts_are_on_by_default_and_respect_the_switch_and_read_denials() {
+    let plain = std::path::Path::new("src/lib.rs");
+    assert!(super::edit_excerpt_wanted(false, plain, false));
+    assert!(
+        !super::edit_excerpt_wanted(false, plain, true),
+        "switched off"
+    );
+    assert!(
+        !super::edit_excerpt_wanted(true, plain, false),
+        "isolated path"
+    );
+    assert!(
+        !super::edit_excerpt_wanted(false, std::path::Path::new("app/.env"), false),
+        "a path read refuses"
+    );
+}

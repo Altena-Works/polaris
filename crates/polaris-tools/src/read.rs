@@ -65,7 +65,7 @@ pub fn read(path: &Path, offset: usize, limit: usize) -> Result<String, ToolErro
     read_with_budget(path, offset, limit, budget)
 }
 
-fn read_with_budget(
+pub(crate) fn read_with_budget(
     path: &Path,
     offset: usize,
     limit: usize,
