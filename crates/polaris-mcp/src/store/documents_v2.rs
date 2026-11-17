@@ -143,7 +143,13 @@ fn safe_hash<T: Serialize>(value: &T) -> Result<String, Error> {
 fn fresh_token() -> Result<String, Error> {
     let mut bytes = [0_u8; 32];
     // Kernel CSPRNG, with no caller-controlled seed or filesystem fallback.
-    if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+    // The libc crate has no getentropy for musl; getrandom(2) is the same source.
+    #[cfg(target_os = "linux")]
+    let failed = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) }
+        != bytes.len() as isize;
+    #[cfg(not(target_os = "linux"))]
+    let failed = unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0;
+    if failed {
         return Err(Error::Auth);
     }
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())

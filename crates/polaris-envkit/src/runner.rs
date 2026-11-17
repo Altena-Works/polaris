@@ -29,9 +29,10 @@ use std::{
 
 mod publication_checks;
 pub use publication_checks::validate_publishing_snapshot;
-#[cfg(unix)]
+// Its imports and every caller are macOS-only; on Linux it would not compile.
+#[cfg(target_os = "macos")]
 mod filesystem;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 use filesystem::{create_file, merge_runtime, private_directory, relocate_venv};
 
 #[derive(Debug, thiserror::Error)]
