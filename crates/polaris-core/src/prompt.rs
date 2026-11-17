@@ -33,6 +33,21 @@ Rules:
 - Size the work first. Spawn it whole, one delegation per feature; below a file or two the round trip costs more than it saves. Give work that reads the same files to one delegation, not several.
 ";
 
+/// Request economy M2 (2026-11-17): in the Terminal-Bench runs most polaris
+/// requests carried one tool call. Calls in one response run in order and do
+/// not stop on a failure, so a change and the check that depends on it stay
+/// apart. Root only; `POLARIS_ECONOMY_DISABLE=batch-guidance` drops it.
+pub(crate) const BATCH_LINE: &str = "- Batch independent reads and searches in one response; keep a change apart from checks that depend on it.\n";
+
+/// The root rules: `SYSTEM_PROMPT` and, unless switched off, `BATCH_LINE`.
+pub(crate) fn root_prompt() -> String {
+    let mut s = String::from(SYSTEM_PROMPT);
+    if !polaris_tools::economy::disabled(polaris_tools::economy::BATCH_GUIDANCE) {
+        s.push_str(BATCH_LINE);
+    }
+    s
+}
+
 /// A built-in behavior preset for the root system prompt. It is compiled in,
 /// never read from a file, and chosen only by the user's own configuration or
 /// the `--prompt-profile` flag, so no repository can select or change it.
@@ -119,7 +134,7 @@ pub(crate) fn build_system(profile: Profile, constitution: &str, environment: &s
         (false, false) => format!("{preset}\n{rules}"),
     };
     let environment = crate::constitution::cap(environment, crate::constitution::ENVIRONMENT_LIMIT);
-    let mut s = String::from(SYSTEM_PROMPT);
+    let mut s = root_prompt();
     if !constitution.is_empty() {
         s.push_str("\n## Project rules\n");
         s.push_str(&constitution);
@@ -343,6 +358,19 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("must actually support the claim"));
     }
 
+    /// Request economy M2: the root carries the batching line by default,
+    /// right after the rules it extends.
+    #[test]
+    fn the_root_prompt_carries_the_batching_line() {
+        let root = root_prompt();
+        assert!(root.starts_with(SYSTEM_PROMPT), "{root}");
+        assert_eq!(&root[SYSTEM_PROMPT.len()..], BATCH_LINE);
+        assert!(BATCH_LINE.starts_with("- Batch independent reads and searches in one response"));
+        assert!(BATCH_LINE.ends_with('\n') && BATCH_LINE.matches('\n').count() == 1);
+        let system = build_system(Profile::Default, "", "");
+        assert!(system.contains(BATCH_LINE), "{system}");
+    }
+
     #[test]
     fn caps_an_oversized_constitution_passed_directly() {
         // Confirm build_system itself carries this protection. Even if a
@@ -351,7 +379,7 @@ mod tests {
         let oversized = "rule".repeat(5000);
         let system = build_system(Profile::Default, &oversized, "");
 
-        let prefix = format!("{SYSTEM_PROMPT}\n## Project rules\n");
+        let prefix = format!("{}\n## Project rules\n", root_prompt());
         let body = system
             .strip_prefix(&prefix)
             .expect("the Project rules section was not assembled")

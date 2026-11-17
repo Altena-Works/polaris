@@ -316,9 +316,8 @@ fn read_spec() -> ToolSpec {
 fn write_spec() -> ToolSpec {
     ToolSpec {
         name: "write".into(),
-        description:
-            "Create a new file. Overwrites an existing file. Creates intermediate directories."
-                .into(),
+        description: "Write a file, replacing any existing one and creating parent directories."
+            .into(),
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
@@ -333,7 +332,7 @@ fn write_spec() -> ToolSpec {
 fn edit_spec() -> ToolSpec {
     ToolSpec {
         name: "edit".into(),
-        description: "Replace part of an existing file. `old` must be a string that is uniquely determined within the file. Fails if there are multiple matches.".into(),
+        description: "Replace the one exact match of `old` in an existing file; fails on zero or several matches.".into(),
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
@@ -352,7 +351,7 @@ fn edit_spec() -> ToolSpec {
 fn bash_spec() -> ToolSpec {
     ToolSpec {
         name: "bash".into(),
-        description: "Run a Windows PowerShell 5.1 command. Use Get-ChildItem and Select-String for find and grep. Writes outside the sandbox are denied.".into(),
+        description: "Run a Windows PowerShell 5.1 command; separate commands with `;`. Use Get-ChildItem and Select-String for find and grep. Writes outside the sandbox are denied.".into(),
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
