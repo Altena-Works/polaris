@@ -60,11 +60,33 @@ const SKILLS: [(&str, &str); 3] = [
 /// same reason as `agent_types`: this is library code on a startup path.
 /// `every_shipped_skill_parses` pins the count so a silent drop cannot
 /// reach a release.
+/// The smallest-change catalog wording before 2026-11-17 (request economy
+/// M4). Imperative and quantified ("Use before", "all"), so the
+/// near-universal rule put it first in every skill search and models called
+/// it at the start of each run. `POLARIS_ECONOMY_DISABLE=skill-wording`
+/// restores it for measurement.
+pub const LEGACY_SMALLEST_CHANGE_DESCRIPTION: &str = "Use before writing non-trivial code: climb the ladder (need it at all, reuse, stdlib, native, installed dep, one line), fix the root cause where callers converge, and check the artifact you measured is the one you changed.";
+
+/// The same rule as `polaris_tools::economy::disabled`, which this crate
+/// cannot depend on.
+fn wording_disabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.split(',').any(|s| s.trim() == "skill-wording"))
+}
+
 pub fn skills() -> Vec<Skill> {
+    skills_with(wording_disabled(
+        std::env::var("POLARIS_ECONOMY_DISABLE").ok().as_deref(),
+    ))
+}
+
+fn skills_with(legacy_wording: bool) -> Vec<Skill> {
     SKILLS
         .iter()
         .filter_map(|(name, manifest)| {
-            let (name, description, body) = crate::frontmatter::parse(manifest, name).ok()?;
+            let (name, mut description, body) = crate::frontmatter::parse(manifest, name).ok()?;
+            if legacy_wording && name == "smallest-change" {
+                description = LEGACY_SMALLEST_CHANGE_DESCRIPTION.into();
+            }
             let envkit = name == "envkit";
             Some(Skill {
                 name: if envkit {
@@ -266,5 +288,31 @@ mod tests {
                 parsed.path.display()
             );
         }
+    }
+
+    /// Request economy M4: the shipped wording is descriptive, and the
+    /// switch brings back the old imperative line unchanged.
+    #[test]
+    fn smallest_change_wording_is_descriptive_unless_switched_back() {
+        let find = |skills: Vec<Skill>| {
+            skills
+                .into_iter()
+                .find(|s| s.name == "smallest-change")
+                .expect("smallest-change ships")
+        };
+        let now = find(skills_with(false));
+        assert!(
+            now.description.starts_with("A ladder for choosing"),
+            "{}",
+            now.description
+        );
+        assert!(!now.description.starts_with("Use "), "{}", now.description);
+        assert!(!now.description.contains(" all"), "{}", now.description);
+        let legacy = find(skills_with(true));
+        assert_eq!(legacy.description, LEGACY_SMALLEST_CHANGE_DESCRIPTION);
+        assert_eq!(legacy.body, now.body, "only the catalog line changes");
+        assert!(wording_disabled(Some("outline,skill-wording")));
+        assert!(!wording_disabled(Some("outline")));
+        assert!(!wording_disabled(None));
     }
 }

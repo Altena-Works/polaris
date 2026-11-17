@@ -1,6 +1,6 @@
 ---
 name: smallest-change
-description: Use before writing non-trivial code: climb the ladder (need it at all, reuse, stdlib, native, installed dep, one line), fix the root cause where callers converge, and check the artifact you measured is the one you changed.
+description: A ladder for choosing the smallest correct change to non-trivial code (whether it is needed, reuse, stdlib, native, installed dep, one line), fixing the root cause where callers converge, and checking that the measured artifact is the changed one.
 ---
 
 # 最小の変更を選ぶ

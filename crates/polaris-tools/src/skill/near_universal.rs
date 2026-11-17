@@ -78,6 +78,22 @@ mod tests {
     use super::*;
     use polaris_skills::Skill;
 
+    /// Request economy M4: the shipped smallest-change line no longer meets
+    /// the near-universal rule, so it stops topping every skill search; the
+    /// legacy line still did.
+    #[test]
+    fn the_shipped_smallest_change_line_is_not_near_universal() {
+        let shipped: Vec<Skill> = polaris_skills::builtin::skills()
+            .into_iter()
+            .filter(|s| s.name == "smallest-change")
+            .collect();
+        assert_eq!(shipped.len(), 1);
+        assert!(near_universal(&shipped).is_empty());
+        let mut legacy = shipped.clone();
+        legacy[0].description = polaris_skills::builtin::LEGACY_SMALLEST_CHANGE_DESCRIPTION.into();
+        assert_eq!(near_universal(&legacy).len(), 1);
+    }
+
     fn skill(name: &str, description: &str) -> Skill {
         Skill {
             name: name.into(),
