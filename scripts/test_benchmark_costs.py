@@ -306,6 +306,7 @@ class BenchmarkCostsTests(unittest.TestCase):
         # 80,000 is billed as ordinary input; 10,000 output; per-million rates.
         for model, expected in (
             ('gpt-6.1-sol', '0.32'),      # .08*2 + .1*.1 + .02*2.5 + .01*10
+            ('gpt-6.2-sol', '0.32'),      # same price card as gpt-6.1-sol (maintainer, 2026-11-18)
             ('gpt-6.1-terra', '0.16'),    # .08*1 + .1*.05 + .02*1.25 + .01*5
             ('gpt-6-luna', '0.0165'),     # .08*.1 + .1*.01 + .02*.125 + .01*.5
         ):

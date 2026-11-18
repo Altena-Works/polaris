@@ -49,6 +49,38 @@ fn the_embedded_table_holds_the_figures_the_scripts_use() {
 }
 
 #[test]
+fn gpt_6_2_sol_is_priced_like_gpt_6_1_sol_as_the_maintainer_stated() {
+    let rates = rates();
+    let old = rates.model("gpt-6.1-sol").expect("gpt-6.1-sol");
+    let new = rates
+        .model("gpt-6.2-sol")
+        .expect("gpt-6.2-sol is in the table");
+    assert_eq!(new.rates_as_of, "2026-11-18");
+    // 2 / 0.1 / 2.5 / 10 USD per million, the same as gpt-6.1-sol.
+    assert_eq!(new.billed_input, Rate(2_000_000));
+    assert_eq!(new.cache_read, Rate(100_000));
+    assert_eq!(new.cache_write, Rate(2_500_000));
+    assert_eq!(new.output, Rate(10_000_000));
+    assert_eq!(
+        (
+            new.billed_input,
+            new.cache_read,
+            new.cache_write,
+            new.output
+        ),
+        (
+            old.billed_input,
+            old.cache_read,
+            old.cache_write,
+            old.output
+        )
+    );
+    assert_eq!(new.long_context_above, old.long_context_above);
+    assert_eq!(new.long_input_multiplier, old.long_input_multiplier);
+    assert_eq!(new.long_output_multiplier, old.long_output_multiplier);
+}
+
+#[test]
 fn luna_children_use_their_own_rates_including_cache_and_long_context() {
     let rates = rates();
     let model = rates.model("gpt-5.6-luna").expect("the M23 child model");
