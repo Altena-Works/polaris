@@ -109,9 +109,24 @@
         "output_multiplier": "1.5"
       }
     },
+    "gpt-6.2-astra": {
+      "rates_as_of": "2026-11-18",
+      "sources": ["https://developers.openai.com/api/docs/models/gpt-6.2-astra", "https://developers.openai.com/api/docs/pricing", "https://developers.openai.com/api/docs/guides/prompt-caching"],
+      "api_per_million": {
+        "billed_input": "8",
+        "cache_read": "0.4",
+        "cache_write": "10",
+        "output": "40"
+      },
+      "long_context": {
+        "input_tokens_above": 272000,
+        "input_multiplier": "2",
+        "output_multiplier": "1.5"
+      }
+    },
     "gpt-6.2-sol": {
       "rates_as_of": "2026-11-18",
-      "sources": ["利用者（メンテナー）からの連絡、2026-11-18：gpt-6.2-sol は gpt-6.1-sol と同額。公式の価格ページでの確認は未了"],
+      "sources": ["https://developers.openai.com/api/docs/models/gpt-6.2-sol", "https://developers.openai.com/api/docs/pricing", "https://developers.openai.com/api/docs/guides/prompt-caching"],
       "api_per_million": {
         "billed_input": "2",
         "cache_read": "0.1",

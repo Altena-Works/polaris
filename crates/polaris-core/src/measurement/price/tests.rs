@@ -49,7 +49,7 @@ fn the_embedded_table_holds_the_figures_the_scripts_use() {
 }
 
 #[test]
-fn gpt_6_2_sol_is_priced_like_gpt_6_1_sol_as_the_maintainer_stated() {
+fn gpt_6_2_sol_is_priced_like_gpt_6_1_sol_as_the_official_pages_state() {
     let rates = rates();
     let old = rates.model("gpt-6.1-sol").expect("gpt-6.1-sol");
     let new = rates
@@ -78,6 +78,23 @@ fn gpt_6_2_sol_is_priced_like_gpt_6_1_sol_as_the_maintainer_stated() {
     assert_eq!(new.long_context_above, old.long_context_above);
     assert_eq!(new.long_input_multiplier, old.long_input_multiplier);
     assert_eq!(new.long_output_multiplier, old.long_output_multiplier);
+}
+
+#[test]
+fn gpt_6_2_astra_has_its_own_rates_and_the_long_context_rule() {
+    let rates = rates();
+    let model = rates
+        .model("gpt-6.2-astra")
+        .expect("gpt-6.2-astra is in the table");
+    assert_eq!(model.rates_as_of, "2026-11-18");
+    // 8 / 0.4 / 10 / 40 USD per million. gpt-6-astra's 10 / 1 / 12.5 / 50 is not borrowed.
+    assert_eq!(model.billed_input, Rate(8_000_000));
+    assert_eq!(model.cache_read, Rate(400_000));
+    assert_eq!(model.cache_write, Rate(10_000_000));
+    assert_eq!(model.output, Rate(40_000_000));
+    assert_eq!(model.long_context_above, 272_000);
+    assert_eq!(model.long_input_multiplier, 2_000_000);
+    assert_eq!(model.long_output_multiplier, 1_500_000);
 }
 
 #[test]

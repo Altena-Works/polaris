@@ -306,7 +306,8 @@ class BenchmarkCostsTests(unittest.TestCase):
         # 80,000 is billed as ordinary input; 10,000 output; per-million rates.
         for model, expected in (
             ('gpt-6.1-sol', '0.32'),      # .08*2 + .1*.1 + .02*2.5 + .01*10
-            ('gpt-6.2-sol', '0.32'),      # same price card as gpt-6.1-sol (maintainer, 2026-11-18)
+            ('gpt-6.2-sol', '0.32'),      # same price card as gpt-6.1-sol (official pages, 2026-11-18)
+            ('gpt-6.2-astra', '1.28'),    # .08*8 + .1*.4 + .02*10 + .01*40
             ('gpt-6.1-terra', '0.16'),    # .08*1 + .1*.05 + .02*1.25 + .01*5
             ('gpt-6-luna', '0.0165'),     # .08*.1 + .1*.01 + .02*.125 + .01*.5
         ):
@@ -315,6 +316,9 @@ class BenchmarkCostsTests(unittest.TestCase):
                     price_usage(model, 200000, 100000, 20000, 10000),
                     __import__('decimal').Decimal(expected))
         # Past 272,000 input, input and cache double and output is 1.5x.
+        self.assertEqual(
+            price_usage('gpt-6.2-astra', 300000, 100000, 0, 10000),
+            __import__('decimal').Decimal('3.88'))  # (.2*8 + .1*.4)*2 + .01*40*1.5 = 3.28 + 0.6
         self.assertEqual(
             price_usage('gpt-6.1-terra', 300000, 0, 0, 10000),
             __import__('decimal').Decimal('0.675'))  # .3*1*2 + .01*5*1.5
