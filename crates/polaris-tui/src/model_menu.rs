@@ -150,8 +150,8 @@ pub(super) async fn bind_saved_local_model(
         .map_err(LocalMiss::Unusable)
 }
 
-/// Runs the `/model` picker — three hosted choices plus one local-runtime
-/// entry. Reasoning effort is intentionally absent because routing owns it.
+/// Runs the `/model` picker — the hosted choices of `MODEL_CATALOG` plus one
+/// local-runtime entry. Reasoning effort is intentionally absent because routing owns it.
 fn run_model_picker<B: ratatui::backend::Backend, R: approver::KeyReader>(
     terminal: &RefCell<ratatui::Terminal<B>>,
     reader: &mut R,

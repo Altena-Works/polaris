@@ -29,8 +29,9 @@ cargo build --release
 - **推論強度の既定値と優先順**：one-shot 実行では省略時に `xhigh` を使う。対話TUIでは省略時に自動判定し、`--effort` で明示した値が優先される。APIにはモデル名と推論強度を別々に渡す。この設定は root 実行自身の強度であり、委譲先の強度は `[tier.*]` が決める。
 - **指定可能な値**：CLIが受け付ける値は `low`・`medium`・`high`・`xhigh`・`max` の5つである。`max` は Responses API 限定だが、主経路が `/responses` なので使える。
 - **モデルごとの強度範囲**：
-  - `gpt-6-luna`・`gpt-6.1-terra`・`gpt-6.1-sol`：`medium` 〜 `max`（強さを指定しないとき、`gpt-6-luna` だけは `high` で動かす）
-  - `gpt-6-astra`：`high` 〜 `max`
+  - `gpt-6-luna`・`gpt-6.1-terra`・`gpt-6.1-sol`・`gpt-6.2-sol`：`medium` 〜 `max`（強さを指定しないとき、`gpt-6-luna` だけは `high` で動かす）
+  - `gpt-6-astra`・`gpt-6.2-astra`：`high` 〜 `max`
+  - ※ `gpt-6.2-sol` と `gpt-6.2-astra` は `/model` の一覧と `--model` で選べる。同じ系列の範囲に合わせて置いたもので、モデルの層（`dwarf`〜`supergiant`）の割り当て、既定のモデル、料金表、使用枠の表、実験設定の `POLARIS_CACHE_MODE` の対象は、確かめられるまで変えていない。
   - ※ これより低い指定は下限へ引き上げる。
 - **`openai` プロバイダの制約**：現行の `openai` プロバイダは `/chat/completions` を使う。公式仕様では Astra の tool calling に Responses API が必要なため、この経路での Astra のツール実行は非対応である。`codex` プロバイダは別の Responses 形式の実装であり、APIキー用の Responses 対応とは区別する（[Astra移行ガイド](https://developers.openai.com/api/docs/guides/latest-model)）。
 - **Web検索（`--web-search`）**：`disabled`、`cached`、`live` を受け付けるが、現在のChatGPT認証先は Responses 形式の上限契約を確認していない。既定の `disabled` だけが利用でき、`cached` と `live` は明示しても開始前に拒否される（`cached` もローカルのオフライン検索を意味しない）。動作する live 用コマンドはまだ案内しない。内部の Web 検索経路と上記の提供条件は維持している。

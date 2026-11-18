@@ -1222,7 +1222,14 @@ fn the_rewind_preview_warns_about_file_changes_and_requires_a_second_action() {
 fn the_model_picker_marks_the_current_model_and_highlights_the_selection() {
     assert_eq!(
         MODEL_CATALOG,
-        &["gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"]
+        &[
+            "gpt-6-astra",
+            "gpt-6.2-astra",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna"
+        ]
     );
     let backend = TestBackend::new(70, 14);
     let mut terminal = Terminal::new(backend).expect("terminal");
@@ -1271,8 +1278,8 @@ fn the_model_picker_marks_a_local_selection_separately() {
 fn the_model_picker_keeps_the_selected_option_visible_on_a_short_terminal() {
     let mut terminal = Terminal::new(TestBackend::new(70, 8)).expect("terminal");
     for (selected, expected) in [
-        (MODEL_CATALOG.len(), "❯ 5. Local model"),
-        (MODEL_CATALOG.len() - 1, "❯ 4. gpt-6-luna"),
+        (MODEL_CATALOG.len(), "❯ 7. Local model"),
+        (MODEL_CATALOG.len() - 1, "❯ 6. gpt-6-luna"),
     ] {
         terminal
             .draw(|f| render_model_picker(f, "gpt-6-astra", false, selected))

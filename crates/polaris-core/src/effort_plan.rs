@@ -19,11 +19,12 @@ pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// The lowest effort a model is run at. luna, terra and sol run from
 /// `medium` to `max`; astra is chosen for work judged to need it, so it runs
-/// from `high`. Other models have none.
+/// from `high`. The gpt-6.2 sol and astra follow their family's range. Other
+/// models have none.
 pub fn floor(model: &str) -> Option<&'static str> {
     match model {
-        "gpt-6-luna" | "gpt-6.1-terra" | "gpt-6.1-sol" => Some("medium"),
-        "gpt-6-astra" => Some("high"),
+        "gpt-6-luna" | "gpt-6.1-terra" | "gpt-6.1-sol" | "gpt-6.2-sol" => Some("medium"),
+        "gpt-6-astra" | "gpt-6.2-astra" => Some("high"),
         _ => None,
     }
 }
@@ -421,16 +422,15 @@ mod tests {
 
     #[test]
     fn each_model_has_its_range() {
-        for model in ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol"] {
+        for model in ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6.2-sol"] {
             assert_eq!(at_least_floor(model, "low"), ("medium".into(), true));
             assert_eq!(at_least_floor(model, "medium"), ("medium".into(), false));
             assert_eq!(at_least_floor(model, "max"), ("max".into(), false));
         }
-        assert_eq!(
-            at_least_floor("gpt-6-astra", "medium"),
-            ("high".into(), true)
-        );
-        assert_eq!(at_least_floor("gpt-6-astra", "max"), ("max".into(), false));
+        for model in ["gpt-6-astra", "gpt-6.2-astra"] {
+            assert_eq!(at_least_floor(model, "medium"), ("high".into(), true));
+            assert_eq!(at_least_floor(model, "max"), ("max".into(), false));
+        }
         assert_eq!(at_least_floor("other", "low"), ("low".into(), false));
     }
 }

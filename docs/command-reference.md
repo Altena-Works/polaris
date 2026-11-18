@@ -44,7 +44,7 @@
 
 | コマンド | 役割 | 主な出力・反映時期 |
 | --- | --- | --- |
-| `/model` | 次のターンで使うモデルを選ぶ。保存したモデルを選べず送信が止まった会話も、ここで選べば続けられる。選び終えると、その会話を行うproviderとモデルとして会話に記録する。 | `gpt-6-astra`、`gpt-6.1-sol`、`gpt-6.1-terra`、`gpt-6-luna`、`Local model` の選択画面。成功時 `model set to <model>`。 |
+| `/model` | 次のターンで使うモデルを選ぶ。保存したモデルを選べず送信が止まった会話も、ここで選べば続けられる。選び終えると、その会話を行うproviderとモデルとして会話に記録する。 | `gpt-6-astra`、`gpt-6.2-astra`、`gpt-6.1-sol`、`gpt-6.2-sol`、`gpt-6.1-terra`、`gpt-6-luna`、`Local model` の選択画面。成功時 `model set to <model>`。 |
 | `/permissions` | 起動時に許された範囲で承認方針を選ぶ。 | `Never` / `OnRequest` / `Always` の選択画面と `permissions set to <policy>`。起動時の境界を超える選択は拒否し、再起動用の引数を案内する。 |
 
 - **`Local model` の選択**：loopbackのOllama / LM Studioへモデル在庫を問い合わせる。ツール対応を確認できたモデルを選び、成功時に `local model set to Ollama · <model>` 等を表示する（候補がなければ `no connected local models`）。なお、推論強度を選ぶ画面ではない。
