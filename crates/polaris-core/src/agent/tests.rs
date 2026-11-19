@@ -9648,6 +9648,7 @@ async fn the_blocker_gate_sends_a_blocked_answer_back_once_and_leaves_other_answ
         completion: false,
         loop_nudge: false,
         blocker: true,
+        recheck: false,
         data: false,
         lean: false,
     };
@@ -9694,6 +9695,65 @@ async fn the_blocker_gate_sends_a_blocked_answer_back_once_and_leaves_other_answ
         },
     ];
     assert_eq!(gated_turn(stubborn, gates).await.1, 2);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn the_recheck_gate_challenges_a_second_blocked_answer_once_after_the_blocker_gate() {
+    let answers = |texts: &[&str]| {
+        texts
+            .iter()
+            .map(|t| CompletionResponse {
+                text: (*t).into(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>()
+    };
+    let gates = crate::quality::Gates {
+        blocker: true,
+        recheck: true,
+        ..Default::default()
+    };
+    let (session, requests) = gated_turn(
+        answers(&[
+            "Infeasible.",
+            "Still infeasible.",
+            "Narrower scope; plan made.",
+        ]),
+        gates,
+    )
+    .await;
+    assert_eq!(requests, 3);
+    assert_eq!(
+        session.messages.last().unwrap().content,
+        "Narrower scope; plan made."
+    );
+    let rechecks = |s: &Session| {
+        s.messages
+            .iter()
+            .filter(|m| {
+                m.content.starts_with("[harness] ") && m.content.contains("narrowest scope")
+            })
+            .count()
+    };
+    assert_eq!(rechecks(&session), 1);
+    // A third blocked answer is accepted: two challenges, not a loop.
+    let (session, requests) = gated_turn(
+        answers(&[
+            "Infeasible.",
+            "Still infeasible.",
+            "Infeasible, with quotes.",
+        ]),
+        gates,
+    )
+    .await;
+    assert_eq!((requests, rechecks(&session)), (3, 1));
+    // Without the blocker gate there was no first challenge, so no recheck.
+    let alone = crate::quality::Gates {
+        recheck: true,
+        ..Default::default()
+    };
+    assert_eq!(gated_turn(answers(&["Infeasible."]), alone).await.1, 1);
 }
 
 #[tokio::test]

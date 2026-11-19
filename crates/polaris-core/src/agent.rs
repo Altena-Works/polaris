@@ -1508,6 +1508,7 @@ pub(crate) async fn run_loop(
     };
     let mut completion_rounds = 0u32;
     let mut review_rounds = 0u32;
+    let mut blocker_challenged = false;
     let mut loop_nudged = false;
     loop {
         check_event_delivery(events.as_ref())?;
@@ -1951,6 +1952,17 @@ pub(crate) async fn run_loop(
                         })
                         .unwrap_or_default(),
                 )
+            {
+                review_rounds += 1;
+                blocker_challenged = gates.blocker && crate::quality::declares_blocked(&res.text);
+                session.push_instruction(&ask);
+                session.check_persistence()?;
+                continue;
+            }
+            if gates.recheck
+                && blocker_challenged
+                && review_rounds == 1
+                && let Some(ask) = crate::quality::recheck_request(&res.text)
             {
                 review_rounds += 1;
                 session.push_instruction(&ask);

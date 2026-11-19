@@ -2,7 +2,7 @@
 //! corrections it makes before an error loop ends a turn.
 //!
 //! Each is a switch, off unless named in `POLARIS_QUALITY` (a comma list of
-//! `completion`, `loop`, `blocker`, `data` and `lean`), because neither is shown to help yet: they are
+//! `completion`, `loop`, `blocker`, `recheck`, `data` and `lean`), because neither is shown to help yet: they are
 //! measured against runs without them before they are kept. They apply to the
 //! root only; a subagent finishes when it finishes.
 //!
@@ -52,6 +52,8 @@ const BLOCKED_WORDS: [&str; 24] = [
     "route_feasible: false",
 ];
 
+const RECHECK: &str = "You still conclude that the task cannot be satisfied. Take the check that shows it, and for each limit or requirement in it, quote where the task text, the data or the code you were given makes it apply at that point (that leg, stage, item or case); code you wrote yourself does not count. Where the source states a requirement but not where it applies, the scope is your choice: apply the narrowest scope the source allows and run the check again. If every stated limit then holds, apply that and finish; otherwise give the final answer with the quotes.";
+
 const DATA: &str = "These keys appear in the input data files but nowhere in your code: {KEYS}. For each, decide from the task text and the key's name whether leaving it out is correct; if it names something the task asks for (a time, a cost, a limit, a step, a rule), implement it. Do not write new test suites.";
 
 const LOOP: &str = "The same tool error has now happened three times in a row. Do not repeat it. State in one sentence why it keeps failing, then try a different approach; if nothing else can work, stop and explain what blocks you.";
@@ -61,6 +63,9 @@ pub struct Gates {
     pub completion: bool,
     pub loop_nudge: bool,
     pub blocker: bool,
+    /// After `blocker` challenged a blocked answer, challenges a second one
+    /// once more, asking where each limit is stated to apply.
+    pub recheck: bool,
     pub data: bool,
     /// Adds one line to the unattended profile: check with throwaway scripts
     /// and write no test files of its own.
@@ -75,6 +80,7 @@ impl Gates {
                 "completion" => gates.completion = true,
                 "loop" => gates.loop_nudge = true,
                 "blocker" => gates.blocker = true,
+                "recheck" => gates.recheck = true,
                 "data" => gates.data = true,
                 "lean" => gates.lean = true,
                 _ => {}
@@ -96,7 +102,13 @@ pub fn blocker_request(answer: &str) -> Option<String> {
     declares_blocked(answer).then(|| format!("{MARK}{BLOCKER}"))
 }
 
-fn declares_blocked(answer: &str) -> bool {
+/// The message to send when the answer after a `blocker` challenge still
+/// declares the task blocked.
+pub fn recheck_request(answer: &str) -> Option<String> {
+    declares_blocked(answer).then(|| format!("{MARK}{RECHECK}"))
+}
+
+pub(crate) fn declares_blocked(answer: &str) -> bool {
     let lowered = answer.to_lowercase();
     BLOCKED_WORDS.iter().any(|word| lowered.contains(word))
 }
@@ -328,6 +340,10 @@ mod tests {
             blocker_request("Operational blocker: all 24 tours are infeasible.").expect("blocked");
         assert!(ask.starts_with(MARK) && ask.contains("a choice of your own"));
         assert!(blocker_request("No feasible tour exists at this altitude.").is_some());
+        assert!(Gates::parse("blocker,recheck").recheck && !Gates::parse("blocker").recheck);
+        let again = recheck_request("Still infeasible.").expect("blocked again");
+        assert!(again.starts_with(MARK) && again.contains("narrowest scope"));
+        assert!(recheck_request("Plan made; every limit holds.").is_none());
         assert!(blocker_request("Done. All 24 tests pass and the plan is feasible.").is_none());
         assert!(blocker_request("").is_none());
     }
