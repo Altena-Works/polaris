@@ -45,24 +45,40 @@ const DISCOVER_LINE: &str =
     "- Discover unknown paths by reading their parent directory; never guess file contents.\n";
 const FIND_PATH_LINE: &str = "- Find unknown paths with one find command (bash), or by reading their parent directory; never guess file contents.\n";
 
+/// The spawn sentence, the last bullet of `SYSTEM_PROMPT`. The unattended root
+/// prompt drops it under `POLARIS_TUNE=no-spawn-line` (P14); the spawn tool
+/// schema is unchanged.
+const SPAWN_LINE: &str = "- Size the work first. Spawn it whole, one delegation per feature; below a file or two the round trip costs more than it saves. Give work that reads the same files to one delegation, not several.\n";
+
 /// The root rules: `SYSTEM_PROMPT` and, unless switched off, `BATCH_LINE`.
-/// `FIND_PATH_LINE` takes the place of `DISCOVER_LINE` when `find-path` is on.
-pub(crate) fn root_prompt() -> String {
+/// `FIND_PATH_LINE` takes the place of `DISCOVER_LINE` when `find-path` is on,
+/// and `SPAWN_LINE` is left out when `spawn` is false.
+fn root_prompt_for(spawn: bool) -> String {
     root_prompt_with(
         !polaris_tools::economy::disabled(polaris_tools::economy::BATCH_GUIDANCE),
         polaris_tools::tune::on(polaris_tools::tune::FIND_PATH),
+        spawn,
     )
 }
 
-fn root_prompt_with(batch: bool, find_path: bool) -> String {
+fn root_prompt_with(batch: bool, find_path: bool, spawn: bool) -> String {
     let mut s = String::from(SYSTEM_PROMPT);
     if find_path {
         s = s.replacen(DISCOVER_LINE, FIND_PATH_LINE, 1);
+    }
+    if !spawn {
+        s = s.replacen(SPAWN_LINE, "", 1);
     }
     if batch {
         s.push_str(BATCH_LINE);
     }
     s
+}
+
+/// Whether the root prompt keeps its spawn sentence. Only the unattended
+/// profile may drop it, and only while `no-spawn-line` is on.
+fn spawn_line_kept(profile: Profile, no_spawn_line: bool) -> bool {
+    !(no_spawn_line && profile == Profile::Unattended)
 }
 
 /// A built-in behavior preset for the root system prompt. It is compiled in,
@@ -139,7 +155,10 @@ pub(crate) fn build_system(profile: Profile, constitution: &str, environment: &s
         profile,
         constitution,
         environment,
-        &root_prompt(),
+        &root_prompt_for(spawn_line_kept(
+            profile,
+            polaris_tools::tune::on(polaris_tools::tune::NO_SPAWN_LINE),
+        )),
         crate::quality::Gates::from_env().lean,
         polaris_tools::tune::on(polaris_tools::tune::STOP_WHEN_VERIFIED),
     )
@@ -403,7 +422,7 @@ mod tests {
     /// right after the rules it extends.
     #[test]
     fn the_root_prompt_carries_the_batching_line() {
-        let root = root_prompt();
+        let root = root_prompt_for(true);
         assert!(root.starts_with(SYSTEM_PROMPT), "{root}");
         assert_eq!(&root[SYSTEM_PROMPT.len()..], BATCH_LINE);
         assert!(BATCH_LINE.starts_with("- Batch independent reads and searches in one response"));
@@ -411,18 +430,18 @@ mod tests {
         let system = build_system(Profile::Default, "", "");
         assert!(system.contains(BATCH_LINE), "{system}");
         // `POLARIS_ECONOMY_DISABLE=batch-guidance` leaves the rules as they were.
-        assert_eq!(root_prompt_with(true, false), root);
-        assert_eq!(root_prompt_with(false, false), SYSTEM_PROMPT);
+        assert_eq!(root_prompt_with(true, false, true), root);
+        assert_eq!(root_prompt_with(false, false, true), SYSTEM_PROMPT);
     }
 
     /// `POLARIS_TUNE=find-path` swaps the one-read-per-level rule for one
     /// `find`. Off, the root prompt is the one it was.
     #[test]
     fn the_find_path_switch_swaps_the_discovery_line() {
-        let off = root_prompt_with(true, false);
+        let off = root_prompt_with(true, false, true);
         assert!(off.contains(DISCOVER_LINE), "{off}");
         assert!(!off.contains("one find command"), "{off}");
-        let on = root_prompt_with(true, true);
+        let on = root_prompt_with(true, true, true);
         assert!(!on.contains("Discover unknown paths"), "{on}");
         assert!(on.contains(FIND_PATH_LINE), "{on}");
         assert_eq!(
@@ -440,7 +459,7 @@ mod tests {
             Profile::Default,
             "",
             "",
-            &root_prompt_with(true, true),
+            &root_prompt_with(true, true, true),
             false,
             false,
         );
@@ -455,7 +474,7 @@ mod tests {
             Profile::Default,
             "",
             "",
-            &root_prompt_with(true, false),
+            &root_prompt_with(true, false, true),
             false,
             false,
         );
@@ -479,7 +498,7 @@ mod tests {
         let oversized = "rule".repeat(5000);
         let system = build_system(Profile::Default, &oversized, "");
 
-        let prefix = format!("{}\n## Project rules\n", root_prompt());
+        let prefix = format!("{}\n## Project rules\n", root_prompt_for(true));
         let body = system
             .strip_prefix(&prefix)
             .expect("the Project rules section was not assembled")
@@ -575,7 +594,7 @@ mod tests {
             std::path::Path::new(&huge_cwd),
             Some("feat/m1-headless-loop"),
         );
-        let root = root_prompt_with(true, false);
+        let root = root_prompt_with(true, false, true);
         let on_system =
             build_system_with_root(Profile::Unattended, &rules, &env, &root, true, true);
         let on = crate::budget::always_on_tokens(
@@ -595,12 +614,88 @@ mod tests {
     /// The stop sentence reaches the prompt only in the lean unattended profile.
     #[test]
     fn the_stop_line_is_added_only_to_the_lean_unattended_profile() {
-        let root = root_prompt_with(true, false);
+        let root = root_prompt_with(true, false, true);
         let stop = "When your checks pass, finish";
         let prompt = |profile, lean| build_system_with_root(profile, "", "", &root, lean, true);
         assert!(prompt(Profile::Unattended, true).contains(stop));
         assert!(!prompt(Profile::Unattended, false).contains(stop));
         assert!(!prompt(Profile::Default, true).contains(stop));
+    }
+
+    /// The spawn sentence is the last bullet of the pinned constant, and the
+    /// root prompt built from it is the constant plus the batching line.
+    #[test]
+    fn the_spawn_line_is_the_last_bullet_of_the_system_prompt() {
+        assert!(SYSTEM_PROMPT.ends_with(SPAWN_LINE), "{SYSTEM_PROMPT}");
+        assert_eq!(
+            root_prompt_with(true, false, true),
+            format!("{SYSTEM_PROMPT}{BATCH_LINE}")
+        );
+    }
+
+    /// `no-spawn-line` drops that one bullet and nothing else, and only from
+    /// the unattended root prompt. Both branches are measured.
+    #[test]
+    fn the_no_spawn_line_switch_drops_only_the_spawn_bullet() {
+        let on = root_prompt_with(true, false, false);
+        let off = root_prompt_with(true, false, true);
+        assert!(!on.contains("Size the work first"), "{on}");
+        assert!(off.contains("Spawn it whole"), "{off}");
+        assert_eq!(on.len() + SPAWN_LINE.len(), off.len());
+        assert!(on.starts_with(&SYSTEM_PROMPT[..SYSTEM_PROMPT.len() - SPAWN_LINE.len()]));
+        assert!(on.ends_with(BATCH_LINE));
+        assert!(spawn_line_kept(Profile::Default, true));
+        assert!(spawn_line_kept(Profile::Unattended, false));
+        assert!(!spawn_line_kept(Profile::Unattended, true));
+    }
+
+    /// The prompt-side surface switches on together, at the worst case the
+    /// lean test uses: no spawn sentence, the lean profile, and the shell-only
+    /// system line with its two tools. The totals stay within the budget, and
+    /// they are smaller than the same profile without the switches.
+    #[test]
+    fn the_surface_switches_on_together_stay_within_the_budget() {
+        let rules: String = (0..400).map(|i| format!("rule number {i}\n")).collect();
+        let huge_cwd: String = (0..600).map(|i| format!("/component{i}")).collect();
+        let env = crate::constitution::environment_block(
+            std::path::Path::new(&huge_cwd),
+            std::path::Path::new(&huge_cwd),
+            Some("feat/m1-headless-loop"),
+        );
+        let on_system = crate::agent::with_shell_line(
+            build_system_with_root(
+                Profile::Unattended,
+                &rules,
+                &env,
+                &root_prompt_with(true, false, false),
+                true,
+                true,
+            ),
+            true,
+        );
+        let mut on_tools = polaris_tools::all_specs_with(false, false);
+        crate::agent::retain_shell_tools(&mut on_tools, true);
+        let on = crate::budget::always_on_tokens(&on_system, &on_tools);
+        assert!(
+            on <= crate::budget::BUDGET_LIMIT,
+            "switched on: {on} tokens, over the {} limit",
+            crate::budget::BUDGET_LIMIT
+        );
+        let off_system = crate::agent::with_shell_line(
+            build_system_with_root(
+                Profile::Unattended,
+                &rules,
+                &env,
+                &root_prompt_with(true, false, true),
+                true,
+                true,
+            ),
+            false,
+        );
+        let mut off_tools = polaris_tools::all_specs_with(false, false);
+        crate::agent::retain_shell_tools(&mut off_tools, false);
+        let off = crate::budget::always_on_tokens(&off_system, &off_tools);
+        assert!(on < off, "the switches measure nothing: {on} vs {off}");
     }
 }
 

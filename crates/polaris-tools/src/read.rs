@@ -46,7 +46,23 @@ const DIRECTORY_NOTICE_RESERVE: usize = 256;
 
 /// `offset` is a 0-based line number; `limit` is the number of lines to
 /// return. The line numbers in the output are 1-based.
+/// Largest output a child's read may return under `child-read-cap` (P12).
+pub const CHILD_OUTPUT_BYTES: usize = 64 * 1024;
+
 pub fn read(path: &Path, offset: usize, limit: usize) -> Result<String, ToolError> {
+    read_with_child_cap(path, offset, limit, false)
+}
+
+/// `read`, held to the child cap when `child_cap` (`child-read-cap`, P12): the
+/// output is at most 64 KB, or `POLARIS_READ_OUTPUT_BYTES` when that is smaller.
+/// The notice that a cut-short read leaves names the `offset` to continue from.
+/// Off, this is `read`.
+pub fn read_with_child_cap(
+    path: &Path,
+    offset: usize,
+    limit: usize,
+    child_cap: bool,
+) -> Result<String, ToolError> {
     let budget = std::env::var("POLARIS_READ_OUTPUT_BYTES")
         .ok()
         .map(|value| {
@@ -62,6 +78,11 @@ pub fn read(path: &Path, offset: usize, limit: usize) -> Result<String, ToolErro
                 })
         })
         .transpose()?;
+    let budget = if child_cap {
+        Some(budget.map_or(CHILD_OUTPUT_BYTES, |n| n.min(CHILD_OUTPUT_BYTES)))
+    } else {
+        budget
+    };
     read_with_budget(path, offset, limit, budget)
 }
 
@@ -1167,5 +1188,26 @@ mod tests {
                 "{spelled}: {err:?}"
             );
         }
+    }
+
+    /// `child-read-cap` (P12), both branches: off, a read returns everything
+    /// it is allowed; on, a child's read stops at 64 KB and says where to
+    /// continue. The switch is a bool, so no environment is set here.
+    #[test]
+    fn the_child_read_cap_holds_output_to_64_kb_with_an_offset_hint() {
+        let dir = tempfile::tempdir().expect("can't create temp directory");
+        let file = dir.path().join("long.txt");
+        let body: String = (1..=20_000).map(|i| format!("line {i:05}\n")).collect();
+        std::fs::write(&file, &body).unwrap();
+
+        let off = read_with_child_cap(&file, 0, 100_000, false).unwrap();
+        assert!(off.len() > CHILD_OUTPUT_BYTES, "{}", off.len());
+        assert!(!off.contains("continue with offset="));
+
+        let on = read_with_child_cap(&file, 0, 100_000, true).unwrap();
+        assert!(on.len() <= CHILD_OUTPUT_BYTES + 256, "{}", on.len());
+        assert!(on.starts_with("1\tline 00001\n"), "{on}");
+        assert!(on.contains("continue with offset="), "{on}");
+        assert_eq!(read(&file, 0, 100_000).unwrap(), off);
     }
 }

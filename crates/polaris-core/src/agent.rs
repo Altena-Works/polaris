@@ -467,6 +467,56 @@ fn wants(session: &Session, kinds: &[crate::turn_intent::Work]) -> bool {
     }
 }
 
+/// Whether the session was started with the unattended prompt profile. A
+/// child run gets its own session with no profile, so this is the root's answer.
+fn unattended(session: &Session) -> bool {
+    session
+        .request_prompt
+        .as_ref()
+        .is_some_and(|prompt| prompt.profile() == crate::prompt::Profile::Unattended)
+}
+
+/// Whether a root-only capability schema (`mcp_setup`, `environment`,
+/// `setting`, `computer`) is offered. `lean-tools` (P17) takes them out of
+/// unattended runs.
+pub(crate) fn root_extra_offered(root: bool, lean_tools: bool) -> bool {
+    root && !lean_tools
+}
+
+/// The catalogue without the bundled skills, when `drop` (`no-bundled-skills`,
+/// P08). Their ids are the `builtin:` ones.
+pub(crate) fn without_bundled_skills(
+    mut entries: Vec<polaris_tools::skill::SkillCatalogEntry>,
+    drop: bool,
+) -> Vec<polaris_tools::skill::SkillCatalogEntry> {
+    if drop {
+        entries.retain(|entry| !entry.id.starts_with("builtin:"));
+    }
+    entries
+}
+
+/// The system line `shell-only` (B1) adds to the root. Port of the locomo tree's
+/// `SHELL_ONLY_LINE`.
+pub(crate) const SHELL_ONLY_LINE: &str = "[TOOL:bash_only] Batch ALL independent & runtime-determinable ops into single massive calls (30+ ops OK). Chain via `;`, shell `if/else`, and inline `python3 - <<'PY' ... PY` without splitting turns.";
+
+/// Appends `SHELL_ONLY_LINE` to a system prompt when `on`.
+pub(crate) fn with_shell_line(system: String, on: bool) -> String {
+    if on {
+        format!("{system}\n{SHELL_ONLY_LINE}")
+    } else {
+        system
+    }
+}
+
+/// Leaves only bash and skill when `on` (`shell-only`, B1). Port of the locomo
+/// tree's `retain_shell_tools`. The data gate fires only on write and edit, so
+/// it does not run in a shell-only run.
+pub(crate) fn retain_shell_tools(tools: &mut Vec<polaris_tools::ToolSpec>, on: bool) {
+    if on {
+        tools.retain(|tool| matches!(tool.name.as_str(), "bash" | "skill"));
+    }
+}
+
 /// The tools a read-only phase may offer, or `None` where every tool
 /// stays. `brainstorm` is proposing, not building; `review` says in its
 /// own words not to change code. Offering `write`, `edit` or `spawn`
@@ -1104,14 +1154,17 @@ pub(crate) async fn run_loop(
         .map(|turn| turn.skill_corpus().to_vec())
         .unwrap_or_else(|| skills.to_vec());
     let lookup_skills = lookup_skills_owned.as_slice();
+    let no_bundled =
+        unattended(session) && polaris_tools::tune::on(polaris_tools::tune::NO_BUNDLED_SKILLS);
     let mut optional_skills = tools
         .iter()
         .any(|tool| tool.name == "skill")
         .then(|| {
-            workflow_turn
+            let entries = workflow_turn
                 .as_ref()
                 .map(|turn| turn.catalog_entries())
-                .unwrap_or_else(|| crate::workflow::skill_catalog_entries(skills))
+                .unwrap_or_else(|| crate::workflow::skill_catalog_entries(skills));
+            without_bundled_skills(entries, no_bundled)
         })
         .map(|entries| skill_catalog::Catalog::new(entries, skill_query.into()));
     // Once per run, before the first request: the query does not change
@@ -1147,6 +1200,13 @@ pub(crate) async fn run_loop(
         ))
         .into());
     }
+    // `shell-only` (B1): the root's system text carries the shell line, and its
+    // tools are cut to bash and skill below, once every other push is in.
+    let shell_only = caller == "root"
+        && unattended(session)
+        && polaris_tools::tune::on(polaris_tools::tune::SHELL_ONLY);
+    let shell_system = with_shell_line(system.to_owned(), shell_only);
+    let system = shell_system.as_str();
     let base_system = system;
     let mut request_tools = tools.to_vec();
     // Never advertise `spawn` into an empty catalogue. It costs tokens on
@@ -1166,19 +1226,30 @@ pub(crate) async fn run_loop(
     // taking them away still lost — the same way every other attempt to
     // shrink the always-on context has. **Removing what the model can see
     // makes it write more.** Not retried without a new reason.
-    let mcp_setup = session.mcp_setup.clone().filter(|_| caller == "root");
+    let lean_tools =
+        unattended(session) && polaris_tools::tune::on(polaris_tools::tune::LEAN_TOOLS);
+    let mcp_setup = session
+        .mcp_setup
+        .clone()
+        .filter(|_| root_extra_offered(caller == "root", lean_tools));
     if mcp_setup.is_some() {
         request_tools.push(polaris_tools::mcp_setup_spec());
     }
     #[cfg(target_os = "macos")]
-    let environment = session.environment.clone().filter(|_| caller == "root");
+    let environment = session
+        .environment
+        .clone()
+        .filter(|_| root_extra_offered(caller == "root", lean_tools));
     #[cfg(target_os = "macos")]
     if environment.is_some() {
         request_tools.push(polaris_tools::environment_spec());
     }
     // The bundled setting commands, on the same root-only footing: a child
     // run never gets to change the project's configuration.
-    let setting = session.setting.clone().filter(|_| caller == "root");
+    let setting = session
+        .setting
+        .clone()
+        .filter(|_| root_extra_offered(caller == "root", lean_tools));
     if setting.is_some()
         && wants(
             session,
@@ -1202,7 +1273,7 @@ pub(crate) async fn run_loop(
     // Its 184 tokens are also what carries the root prefix from 995 to
     // 1,179, past the backend's 1,024-token cache minimum. That is a
     // consequence of adding a real capability, not the reason for it.
-    if caller == "root"
+    if root_extra_offered(caller == "root", lean_tools)
         && session.computer.is_some()
         && wants(session, &[crate::turn_intent::Work::Operation])
     {
@@ -1295,6 +1366,7 @@ pub(crate) async fn run_loop(
         request_tools
             .retain(|tool| !matches!(tool.name.as_str(), "write" | "edit" | "spawn" | "computer"));
     }
+    retain_shell_tools(&mut request_tools, shell_only);
     let workflow_system = workflow_turn
         .as_ref()
         .map(|turn| format!("{system}\n{}", turn.body));
@@ -1632,7 +1704,7 @@ pub(crate) async fn run_loop(
         // project rules rather than reusing the one assembled before the
         // turn, so the reread happens here too.
         let refreshed_base = match &session.request_prompt {
-            Some(prompt) => Some(prompt.system_for_request()?),
+            Some(prompt) => Some(with_shell_line(prompt.system_for_request()?, shell_only)),
             None => None,
         };
         // The always-on floor is checked on its own, before the parts that
@@ -2653,6 +2725,11 @@ pub(crate) async fn run_loop(
                     },
                     session.child_memory.clone(),
                     spawn_control,
+                    caller != "root"
+                        && polaris_tools::tune::on(polaris_tools::tune::CHILD_READ_CAP),
+                    caller == "root"
+                        && unattended(session)
+                        && polaris_tools::tune::on(polaris_tools::tune::CHILD_READ_CAP),
                     ctx,
                 )
                 .await
@@ -3279,6 +3356,8 @@ async fn dispatch(
         depth,
         child_memory,
         None,
+        false,
+        false,
         ctx,
     )
     .await
@@ -3300,6 +3379,37 @@ const EDITS_NEED_LOCAL_READ: &str = "edits needs the file read in this process, 
 /// and never for a path `read` refuses.
 fn edit_excerpt_wanted(isolated: bool, path: &Path, disabled: bool) -> bool {
     !disabled && !isolated && !polaris_tools::path_policy::is_denied(path)
+}
+
+/// A data file over this size is not read by a reader child in one call (P12).
+const LARGE_DATA_BYTES: u64 = 1024 * 1024;
+const DATA_EXTENSIONS: [&str; 9] = [
+    "log", "csv", "tsv", "json", "jsonl", "ndjson", "txt", "out", "dat",
+];
+
+/// `child-read-cap` (P12): the refusal for a spawn task that asks a reader to
+/// read a data file over 1 MiB. Only `reader` tasks are refused. The message
+/// tells the root to aggregate the file with a script instead.
+pub(crate) fn large_data_refusal(task: &str, reader: bool) -> Option<String> {
+    if !reader {
+        return None;
+    }
+    task.split(|c: char| c.is_whitespace() || "\"'`,;()[]{}<>=".contains(c))
+        .map(|token| token.trim_end_matches(['.', ':']))
+        .find_map(|token| {
+            let path = Path::new(token);
+            let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+            if !DATA_EXTENSIONS.contains(&ext.as_str()) {
+                return None;
+            }
+            let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
+            (meta.len() > LARGE_DATA_BYTES).then(|| {
+                format!(
+                    "{token} is {} bytes, a data file over 1 MiB. A reader child cannot read it in one call, so it was not spawned. Aggregate it with a bash script (for example awk, grep -c or jq) and report the result.",
+                    meta.len()
+                )
+            })
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3326,6 +3436,10 @@ async fn dispatch_controlled(
     // What resumable subagents of this run left behind.
     child_memory: crate::spawn::ChildMemory,
     spawn_control: Option<crate::spawn::SpawnControlPort>,
+    // `child-read-cap` (P12): this call is a child's, so its reads are held to 64 KB.
+    child_read_cap: bool,
+    // `child-read-cap` (P12): the root's spawn refuses a data file over 1 MiB for a reader.
+    decline_data_reads: bool,
     ctx: &mut ToolContext<'_>,
 ) -> Result<String, String> {
     if let Some(tx) = &events {
@@ -3395,7 +3509,7 @@ async fn dispatch_controlled(
                 polaris_tools::read::outline(Path::new(path)).map_err(|e| e.to_string())
             } else {
                 let path = Path::new(path);
-                polaris_tools::read::read(path, offset, limit)
+                polaris_tools::read::read_with_child_cap(path, offset, limit, child_read_cap)
                     .map(|mut text| {
                         if offset == 0 && tool_economy("dir") && path.is_dir() {
                             text.push_str(&polaris_tools::read::small_files(
@@ -3734,6 +3848,17 @@ async fn dispatch_controlled(
                     write_root,
                 });
             }
+            if decline_data_reads {
+                for task in &tasks {
+                    let reader = agent_types.iter().any(|held| {
+                        held.name == task.agent_type
+                            && held.access == polaris_skills::AgentAccess::Read
+                    });
+                    if let Some(refusal) = large_data_refusal(&task.task, reader) {
+                        break 'spawn Err(refusal);
+                    }
+                }
+            }
             // Boxed to break the type-level cycle
             // `run_loop -> dispatch -> run_wave -> run_one -> run_loop`.
             // It does recurse at runtime now, one rung deep: a subagent
@@ -3900,3 +4025,132 @@ async fn owned_mutation(
 #[cfg(test)]
 #[path = "agent/tests.rs"]
 mod tests;
+
+/// The root-side switches of the Codex-comparison tuning (`no-bundled-skills`,
+/// `lean-tools`, `shell-only`, `child-read-cap`). Each helper takes a bool, so
+/// both branches are measured here without touching `POLARIS_TUNE`.
+#[cfg(test)]
+mod surface_switch_tests {
+    use super::*;
+
+    fn entry(id: &str, name: &str, description: &str) -> polaris_tools::skill::SkillCatalogEntry {
+        polaris_tools::skill::SkillCatalogEntry {
+            id: id.into(),
+            source_identity: format!("/skills/{name}/SKILL.md"),
+            name: name.into(),
+            description: description.into(),
+        }
+    }
+
+    fn catalogue() -> Vec<polaris_tools::skill::SkillCatalogEntry> {
+        vec![
+            entry(
+                "builtin:smallest-change",
+                "smallest-change",
+                "Find the smallest correct change.",
+            ),
+            entry(
+                "user:release-notes",
+                "release-notes",
+                "Write release notes for a tag.",
+            ),
+        ]
+    }
+
+    #[test]
+    fn no_bundled_skills_drops_only_the_builtin_ids_and_both_branches_are_measured() {
+        let kept: Vec<_> = without_bundled_skills(catalogue(), false)
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(kept, ["builtin:smallest-change", "user:release-notes"]);
+        let dropped: Vec<_> = without_bundled_skills(catalogue(), true)
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(dropped, ["user:release-notes"]);
+    }
+
+    /// The catalogue sits outside the always-on total, so its own limit (2,048
+    /// tokens, `skill_catalog::TOKEN_LIMIT`) is what this measures, with and
+    /// without the bundled entries.
+    #[test]
+    fn the_catalogue_without_bundled_skills_stays_within_its_own_limit() {
+        for drop in [false, true] {
+            let mut catalog = skill_catalog::Catalog::new(
+                without_bundled_skills(catalogue(), drop),
+                "smallest correct change release notes".into(),
+            );
+            let projection = catalog.project(&[]);
+            let tokens = crate::budget::count_tokens(&projection.text);
+            assert!(tokens <= 2_048, "{tokens} tokens with drop={drop}");
+            if drop {
+                assert!(
+                    !projection.text.contains("smallest-change"),
+                    "{}",
+                    projection.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_unattended_gate_reads_only_the_session_profile() {
+        let mut session = Session::new();
+        assert!(!unattended(&session));
+        session.request_prompt = Some(
+            crate::prompt::assemble_always_on("", "", &[])
+                .with_profile(crate::prompt::Profile::Unattended),
+        );
+        assert!(unattended(&session));
+    }
+
+    #[test]
+    fn lean_tools_takes_the_root_capabilities_out_only_when_switched_on() {
+        assert!(root_extra_offered(true, false));
+        assert!(!root_extra_offered(true, true));
+        assert!(!root_extra_offered(false, false));
+        assert!(!root_extra_offered(false, true));
+    }
+
+    #[test]
+    fn shell_only_keeps_bash_and_skill_and_adds_the_exact_line() {
+        let mut tools = polaris_tools::all_specs();
+        retain_shell_tools(&mut tools, false);
+        assert!(tools.len() > 2);
+        retain_shell_tools(&mut tools, true);
+        let mut names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["bash", "skill"]);
+        assert_eq!(with_shell_line("root".into(), false), "root");
+        let on = with_shell_line("root".into(), true);
+        assert!(on.ends_with(SHELL_ONLY_LINE), "{on}");
+        assert_eq!(
+            SHELL_ONLY_LINE,
+            "[TOOL:bash_only] Batch ALL independent & runtime-determinable ops into single massive calls (30+ ops OK). Chain via `;`, shell `if/else`, and inline `python3 - <<'PY' ... PY` without splitting turns."
+        );
+    }
+
+    /// `child-read-cap` (P12): a reader spawn is refused a data file over 1 MiB
+    /// and told to aggregate it; a small data file, a non-data file and a
+    /// non-reader are not refused.
+    #[test]
+    fn a_reader_is_refused_a_large_data_file_and_nothing_else() {
+        let dir = tempfile::tempdir().expect("can't create temp directory");
+        let big = dir.path().join("trace.log");
+        std::fs::write(&big, vec![b'x'; LARGE_DATA_BYTES as usize + 1]).unwrap();
+        let small = dir.path().join("small.log");
+        std::fs::write(&small, "short\n").unwrap();
+        let blob = dir.path().join("blob.bin");
+        std::fs::write(&blob, vec![0u8; LARGE_DATA_BYTES as usize + 1]).unwrap();
+        let big_task = format!("Count the errors in {} and report them", big.display());
+        let refusal = large_data_refusal(&big_task, true).expect("a reader is refused");
+        assert!(
+            refusal.contains("trace.log") && refusal.contains("bash"),
+            "{refusal}"
+        );
+        assert!(large_data_refusal(&big_task, false).is_none());
+        assert!(large_data_refusal(&format!("Read {}", small.display()), true).is_none());
+        assert!(large_data_refusal(&format!("Read {}", blob.display()), true).is_none());
+    }
+}
