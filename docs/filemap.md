@@ -1765,6 +1765,7 @@ UPDATE_FILEMAP=1 cargo test -p polaris-core --test filemap
 - `read.rs` — read tool. Line numbers are attached to the output so the model can
 - `schema_validate.rs` — subagent の結果を、型が宣言した JSON Schema に照合するだけの薄い
 - `skill.rs` — skill tool. Returns the body on an exact name match, otherwise returns a
+- `tune.rs` — Codex-comparison tuning switches (2026-11-27). Each change is OFF by
 - `windows_helper.rs` — Dedicated bounded read/apply protocol. No provider/account/TUI dispatcher.
 - `windows_helper_host.rs` — Host-only staging and bounded native helper dispatch. Ordinary TUI admission
 - `write.rs` — `write` tool. The actual write happens inside a confined child process.

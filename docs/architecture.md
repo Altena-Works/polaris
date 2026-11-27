@@ -58,9 +58,10 @@ graph TD
   tui --> provider
   tui --> sandbox
   tui --> skills
+  tui --> tools
 ```
 
-crate 14件、依存 46件。名前の`polaris-`は省いた。開発用の依存は、製品の組み立てを表さないため含めない。
+crate 14件、依存 47件。名前の`polaris-`は省いた。開発用の依存は、製品の組み立てを表さないため含めない。
 
 ## 外部との接続点
 
@@ -75,9 +76,9 @@ crate 14件、依存 46件。名前の`polaris-`は省いた。開発用の依�
 呼び出し側 31件。
 
 - `crates/polaris-cli/src/agents_wrap.rs:38`
-- `crates/polaris-core/src/agent.rs:1861`
-- `crates/polaris-core/src/agent.rs:1903`
-- `crates/polaris-core/src/agent.rs:1906`
+- `crates/polaris-core/src/agent.rs:1950`
+- `crates/polaris-core/src/agent.rs:1992`
+- `crates/polaris-core/src/agent.rs:1995`
 - `crates/polaris-core/src/agent/skill_catalog.rs:45`
 - `crates/polaris-core/src/audit/arbitration.rs:76`
 - `crates/polaris-core/src/audit/arbitration.rs:77`
@@ -97,7 +98,7 @@ crate 14件、依存 46件。名前の`polaris-`は省いた。開発用の依�
 - `crates/polaris-core/src/tier.rs:171`
 - `crates/polaris-core/src/tier.rs:178`
 - `crates/polaris-core/src/tier/chat.rs:59`
-- `crates/polaris-core/src/turn_memory.rs:1178`
+- `crates/polaris-core/src/turn_memory.rs:907`
 - `crates/polaris-tui/src/mcp_commands/operations.rs:205`
 - `crates/polaris-tui/src/mcp_commands/operations.rs:212`
 - `crates/polaris-tui/src/mcp_commands/operations.rs:419`
@@ -147,9 +148,9 @@ crate 14件、依存 46件。名前の`polaris-`は省いた。開発用の依�
 - `crates/polaris-provider/src/openai.rs:145`
 - `crates/polaris-provider/src/openai.rs:147`
 - `crates/polaris-provider/src/turn_affinity.rs:15`
-- `crates/polaris-tui/src/tool_memory.rs:872`
-- `crates/polaris-tui/src/tool_memory.rs:907`
-- `crates/polaris-tui/src/tool_memory.rs:909`
+- `crates/polaris-tui/src/tool_memory.rs:880`
+- `crates/polaris-tui/src/tool_memory.rs:915`
+- `crates/polaris-tui/src/tool_memory.rs:917`
 
 ### 隔離実行
 
@@ -162,8 +163,8 @@ processが動く。
 - `crates/polaris-cli/src/main.rs:2749`
 - `crates/polaris-cli/src/main.rs:2805`
 - `crates/polaris-cli/src/main.rs:2809`
-- `crates/polaris-cli/src/main.rs:4441`
-- `crates/polaris-cli/src/main.rs:4452`
+- `crates/polaris-cli/src/main.rs:4462`
+- `crates/polaris-cli/src/main.rs:4473`
 - `crates/polaris-core/src/desktop_execution.rs:5`
 - `crates/polaris-core/src/environment/native.rs:246`
 - `crates/polaris-core/src/execution_owner.rs:442`
