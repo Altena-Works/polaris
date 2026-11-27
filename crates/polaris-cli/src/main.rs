@@ -3704,6 +3704,27 @@ async fn run_native_turn(args: Args, tool_memory_embedding: Option<(String, Stri
                 eprintln!("{error}");
                 return ExitCode::FAILURE;
             }
+            // A one-shot memory is never saved, so it is made one-shot. With
+            // WRITER_CACHE, its writer answers are kept beside this session.
+            if let Some(make) = turn_memory_factory.clone() {
+                let cache = match &persistence {
+                    Some(saved) => match polaris_core::turn_memory::session_line_cache(
+                        polaris_tools::tune::on(polaris_tools::tune::WRITER_CACHE),
+                        saved.store.directory(),
+                    ) {
+                        Ok(cache) => cache,
+                        Err(error) => {
+                            eprintln!(
+                                "Note: the turn-memory writer cache is unavailable ({error}); the writer is asked afresh."
+                            );
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                session.turn_memory_factory =
+                    Some(polaris_core::turn_memory::one_shot_factory(make, cache));
+            }
             if (args.resume.is_some() || args.fork.is_some())
                 && let Some(mode) = args.workflow_mode
             {

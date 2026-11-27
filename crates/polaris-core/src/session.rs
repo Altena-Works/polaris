@@ -1091,6 +1091,24 @@ impl Session {
         call: &polaris_provider::ToolCall,
         body: String,
     ) -> String {
+        self.read_result_for_history_in(
+            call,
+            body,
+            polaris_tools::tune::on(polaris_tools::tune::READ_SEEN_RESET),
+        )
+    }
+
+    /// `read_result_for_history` with READ_SEEN_RESET given. Under turn-only a
+    /// request carries only the current turn, so with the switch on an earlier
+    /// read counts as a note only if its result is in this turn. Otherwise the
+    /// note would point at text the model cannot see, and the text comes back
+    /// in full.
+    fn read_result_for_history_in(
+        &mut self,
+        call: &polaris_provider::ToolCall,
+        body: String,
+        visible_only: bool,
+    ) -> String {
         const MIN_BYTES: usize = 600;
         let Some(path) = call.arguments["path"].as_str() else {
             return body;
@@ -1104,18 +1122,28 @@ impl Session {
             .unwrap_or(polaris_tools::read::DEFAULT_LIMIT as u64);
         let key = format!("{path}\0{offset}\0{limit}");
         let hash = crate::conversation_state::content_hash(body.as_bytes());
-        if let Some(seen) = self.read_seen.get(&key)
-            && seen.hash == hash
-            && self.messages.iter().any(|message| {
-                message.role == polaris_provider::Role::Tool
-                    && message.tool_call_id.as_deref() == Some(seen.call_id.as_str())
+        let earlier = self
+            .read_seen
+            .get(&key)
+            .filter(|seen| seen.hash == hash)
+            .map(|seen| seen.call_id.clone());
+        if let Some(earlier) = earlier {
+            let from = if visible_only && self.turn_only_reads() {
+                crate::turn_memory::turn_start(&self.messages)
+            } else {
+                0
+            };
+            let visible = self.messages.iter().enumerate().any(|(at, message)| {
+                at >= from
+                    && message.role == polaris_provider::Role::Tool
+                    && message.tool_call_id.as_deref() == Some(earlier.as_str())
                     && crate::conversation_state::content_hash(message.content.as_bytes()) == hash
-            })
-        {
-            return format!(
-                "[Unchanged: this range of {path} is identical to the read at {}, whose text is already above in this conversation.]",
-                seen.call_id
-            );
+            });
+            if visible {
+                return format!(
+                    "[Unchanged: this range of {path} is identical to the read at {earlier}, whose text is already above in this conversation.]"
+                );
+            }
         }
         self.read_seen.insert(
             key,
@@ -1125,6 +1153,13 @@ impl Session {
             },
         );
         body
+    }
+
+    /// Whether this session's requests are turn-only: the agent's test for a
+    /// root run. A child session holds no memory factory, so it is not.
+    fn turn_only_reads(&self) -> bool {
+        matches!(self.uses_strict_history(), Ok(false))
+            && (self.turn_memory.is_some() || self.turn_memory_factory.is_some())
     }
 
     pub fn push_tool_result(&mut self, tool_call_id: &str, content: &str) {
@@ -2062,6 +2097,80 @@ mod read_dedupe_tests {
         assert_eq!(
             run(&mut session, &read("c4", "memory://abc", None), &long),
             long
+        );
+    }
+
+    /// A session whose requests are turn-only: it holds a memory factory.
+    fn turn_only() -> Session {
+        let mut session = Session::new();
+        session.turn_memory_factory = Some(crate::turn_memory::factory(false, None, None));
+        session
+    }
+
+    #[test]
+    fn under_turn_only_a_read_from_an_earlier_turn_is_returned_in_full_with_the_switch() {
+        let mut session = turn_only();
+        let body = "w".repeat(1000);
+        let first = read("c1", "/a.py", None);
+        session.push_user("first");
+        let text = session.read_result_for_history_in(&first, body.clone(), true);
+        session.push_tool_result(&first.id, &text);
+        session.push_user("second");
+        let again = read("c2", "/a.py", None);
+        // The model cannot see the first read now, so a note would point at nothing.
+        assert_eq!(
+            session.read_result_for_history_in(&again, body.clone(), true),
+            body
+        );
+    }
+
+    #[test]
+    fn under_turn_only_a_read_from_an_earlier_turn_keeps_its_note_without_the_switch() {
+        let mut session = turn_only();
+        let body = "w".repeat(1000);
+        let first = read("c1", "/a.py", None);
+        session.push_user("first");
+        let text = session.read_result_for_history_in(&first, body.clone(), false);
+        session.push_tool_result(&first.id, &text);
+        session.push_user("second");
+        let again = read("c2", "/a.py", None);
+        let note = session.read_result_for_history_in(&again, body.clone(), false);
+        assert!(
+            note.starts_with("[Unchanged:") && note.contains("c1"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn under_turn_only_a_read_within_the_same_turn_is_still_a_note_with_the_switch() {
+        let mut session = turn_only();
+        let body = "w".repeat(1000);
+        session.push_user("first");
+        let first = read("c1", "/a.py", None);
+        let text = session.read_result_for_history_in(&first, body.clone(), true);
+        session.push_tool_result(&first.id, &text);
+        let again = read("c2", "/a.py", None);
+        let note = session.read_result_for_history_in(&again, body.clone(), true);
+        assert!(
+            note.starts_with("[Unchanged:") && note.contains("c1"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn without_turn_only_an_earlier_turns_read_keeps_its_note_even_with_the_switch() {
+        let mut session = Session::new();
+        let body = "w".repeat(1000);
+        let first = read("c1", "/a.py", None);
+        session.push_user("first");
+        let text = session.read_result_for_history_in(&first, body.clone(), true);
+        session.push_tool_result(&first.id, &text);
+        session.push_user("second");
+        let again = read("c2", "/a.py", None);
+        let note = session.read_result_for_history_in(&again, body.clone(), true);
+        assert!(
+            note.starts_with("[Unchanged:") && note.contains("c1"),
+            "{note}"
         );
     }
 }

@@ -465,15 +465,25 @@ fn the_finished_line_cites_its_chunks_and_the_files_it_may_name_and_leaves_throu
 async fn what_is_sent_to_the_writer_and_what_it_writes_both_pass_the_gate() {
     use polaris_provider::NetworkBoundary::Unknown;
     let writer = Recording::new(Unknown, |_| Some(format!("topic=check; did=used {LEAK}")));
+    let shared: Arc<dyn polaris_provider::Provider> = writer.clone();
+    let memory = TurnMemory {
+        writer: Some(shared),
+        ..Default::default()
+    };
+    let mut stats = WriterStats::default();
     // A request that holds a secret, as no turn's would, and an answer
     // that repeats one.
     let request = format!("USER: use {GITHUB} now\nASSISTANT: ok");
-    let line = write(Some(&*writer), LINE_SYSTEM, &request, LINE_TOKENS).await;
+    let line = memory
+        .scribe(LINE_SYSTEM, &request, LINE_TOKENS, &mut stats)
+        .await;
     assert_eq!(line.as_deref(), Some("topic=check; did=used [REDACTED]"));
     assert_eq!(writer.sent(), ["USER: use [REDACTED] now\nASSISTANT: ok"]);
     // With nothing but a secret to send, the writer is not asked.
     assert_eq!(
-        write(Some(&*writer), LINE_SYSTEM, GITHUB, LINE_TOKENS).await,
+        memory
+            .scribe(LINE_SYSTEM, GITHUB, LINE_TOKENS, &mut stats)
+            .await,
         None
     );
     assert_eq!(writer.sent().len(), 1);
