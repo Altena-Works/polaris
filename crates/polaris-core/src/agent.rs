@@ -1584,15 +1584,27 @@ pub(crate) async fn run_loop(
             memory.lock().await.ingest(&session.messages);
         }
         if let Some(memory) = session.tool_memory.clone() {
+            // The outline reads the file in this process, so it is only used
+            // where this process may read it (`outline_allowed`).
+            let outline_allowed = crate::tool_memory::outline_allowed(
+                ctx.sandbox.isolated_boundary().is_some(),
+                matches!(
+                    events.as_ref(),
+                    Some(crate::desktop_events::EventSink::Bounded(sink))
+                        if sink.execution().is_some()
+                ),
+            );
             // ponytail: retention shrinks old results in place and
             // `reported_input` is not told, so until the next response
             // replaces it, it counts them in full (compacts early, never
             // late). Drop it here if that ever compacts for nothing.
             let report = memory
-                .retain(
+                .retain_with(
                     &mut session.messages,
                     session.decider.as_deref(),
                     skill_query,
+                    polaris_tools::tune::on(polaris_tools::tune::READ_EXCERPT),
+                    outline_allowed,
                 )
                 .await;
             if report.stored > 0 || report.failed > 0 {

@@ -400,11 +400,10 @@ fn edit_spec_with(batch: bool) -> ToolSpec {
                 "required": ["old", "new"]
             }
         });
+        // No top-level anyOf: strict schemas (Anthropic input_schema, OpenAI
+        // strict mode) refuse it. `batch_from` and the `old is missing` check
+        // in the dispatcher name what is missing instead.
         spec.parameters["required"] = serde_json::json!(["path"]);
-        spec.parameters["anyOf"] = serde_json::json!([
-            {"required": ["old", "new"]},
-            {"required": ["edits"]}
-        ]);
     }
     spec
 }
@@ -601,6 +600,11 @@ mod tests {
             serde_json::json!(["old", "new"])
         );
         assert_eq!(on.parameters["required"], serde_json::json!(["path"]));
+        assert!(
+            on.parameters.get("anyOf").is_none(),
+            "a top-level anyOf is refused by strict schemas: {}",
+            on.parameters
+        );
         assert!(on.description.contains("`edits`"), "{}", on.description);
     }
 

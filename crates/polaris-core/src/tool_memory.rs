@@ -74,23 +74,24 @@ impl ToolMemory {
         judge: Option<&dyn polaris_provider::decision::Decider>,
         query: &str,
     ) -> RetentionReport {
-        self.retain_with(
-            messages,
-            judge,
-            query,
-            polaris_tools::tune::on(polaris_tools::tune::READ_EXCERPT),
-        )
-        .await
+        // No outline: it reads the file in this process, which only a caller
+        // that knows the read stayed here may allow (`retain_with`).
+        self.retain_with(messages, judge, query, false, false).await
     }
 
-    /// `retain` with `read_excerpt` (`READ_EXCERPT`) given: a `read` result's
-    /// excerpt is the file's outline followed by the start of the range.
+    /// `retain` with the excerpt choice given. `read_excerpt` (`READ_EXCERPT`)
+    /// makes a `read` result's excerpt the file's outline followed by the start
+    /// of the range. The outline reads the file from this process, so
+    /// `outline_allowed` is false on an isolated boundary and through an owned
+    /// port, where the path does not name the file that was read; the excerpt
+    /// is then the judged one, as without the switch.
     pub async fn retain_with(
         &self,
         messages: &mut [Message],
         judge: Option<&dyn polaris_provider::decision::Decider>,
         query: &str,
         read_excerpt: bool,
+        outline_allowed: bool,
     ) -> RetentionReport {
         let mut report = RetentionReport::default();
         let Some(groups) = completed_groups(messages) else {
@@ -129,7 +130,7 @@ impl ToolMemory {
                         continue;
                     }
                 };
-                let excerpt = if read_excerpt && call.name == "read" {
+                let excerpt = if read_excerpt && outline_allowed && call.name == "read" {
                     read_excerpt_text(&call, body, EXCERPT_BYTES)
                 } else {
                     crate::error_region::select_judged(judge, query, body, EXCERPT_BYTES).await
@@ -173,6 +174,13 @@ fn read_excerpt_text(call: &ToolCall, body: &str, budget: usize) -> String {
         .and_then(|path| polaris_tools::read::outline(std::path::Path::new(path)).ok())
         .unwrap_or_default();
     read_excerpt(&outline, body, budget)
+}
+
+/// Whether this process may read the file a `read` names, which the outline
+/// needs. False on an isolated boundary (the read ran in the child) and
+/// through an owned port (the read ran there); the caller computes both.
+pub(crate) fn outline_allowed(isolated: bool, owned_port: bool) -> bool {
+    !isolated && !owned_port
 }
 
 /// The outline takes at most half the budget, so the range always shows.
@@ -299,7 +307,12 @@ mod tests {
         (file.display().to_string(), body)
     }
 
-    async fn retain_one_read(path: &str, body: &str, read_excerpt: bool) -> String {
+    async fn retain_one_read(
+        path: &str,
+        body: &str,
+        read_excerpt: bool,
+        outline_allowed: bool,
+    ) -> String {
         let memory = ToolMemory {
             backend: Arc::new(Store::default()),
             mode: RetentionMode::Retrieval,
@@ -317,7 +330,7 @@ mod tests {
         ];
         assert_eq!(
             memory
-                .retain_with(&mut messages, None, "", read_excerpt)
+                .retain_with(&mut messages, None, "", read_excerpt, outline_allowed)
                 .await
                 .stored,
             1
@@ -332,7 +345,7 @@ mod tests {
     async fn a_read_excerpt_is_the_file_outline_then_the_start_of_the_range() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (path, body) = large_read(dir.path());
-        let replacement = retain_one_read(&path, &body, true).await;
+        let replacement = retain_one_read(&path, &body, true, true).await;
         assert!(
             replacement.contains(polaris_tools::outline::HEADER),
             "{replacement}"
@@ -354,11 +367,36 @@ mod tests {
     async fn without_the_switch_a_read_excerpt_has_no_outline() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (path, body) = large_read(dir.path());
-        let replacement = retain_one_read(&path, &body, false).await;
+        let replacement = retain_one_read(&path, &body, false, true).await;
         assert!(
             !replacement.contains(polaris_tools::outline::HEADER),
             "{replacement}"
         );
+    }
+
+    /// On an isolated boundary or through an owned port this process must not
+    /// read the file, so with the switch on the excerpt still has no outline.
+    #[tokio::test]
+    async fn a_read_excerpt_reads_no_outline_where_the_reads_stay_in_the_child() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (path, body) = large_read(dir.path());
+        let replacement = retain_one_read(&path, &body, true, false).await;
+        assert!(
+            !replacement.contains(polaris_tools::outline::HEADER),
+            "{replacement}"
+        );
+        assert!(
+            !replacement.contains("The range read follows"),
+            "{replacement}"
+        );
+    }
+
+    #[test]
+    fn the_outline_is_allowed_only_off_an_isolated_boundary_and_off_a_port() {
+        assert!(outline_allowed(false, false));
+        assert!(!outline_allowed(true, false));
+        assert!(!outline_allowed(false, true));
+        assert!(!outline_allowed(true, true));
     }
 
     #[test]
