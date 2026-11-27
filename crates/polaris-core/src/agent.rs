@@ -1509,6 +1509,10 @@ pub(crate) async fn run_loop(
     let mut completion_rounds = 0u32;
     let mut review_rounds = 0u32;
     let mut blocker_challenged = false;
+    // The answer that drew the last gate, and whether a call that can change
+    // files or the screen has run since (KEEP_ANSWER).
+    let mut gated_answer: Option<String> = None;
+    let mut acted_after_gate = false;
     let mut loop_nudged = false;
     loop {
         check_event_delivery(events.as_ref())?;
@@ -1955,6 +1959,8 @@ pub(crate) async fn run_loop(
             {
                 review_rounds += 1;
                 blocker_challenged = gates.blocker && crate::quality::declares_blocked(&res.text);
+                gated_answer = Some(display_text.clone());
+                acted_after_gate = false;
                 session.push_instruction(&ask);
                 session.check_persistence()?;
                 continue;
@@ -1965,6 +1971,8 @@ pub(crate) async fn run_loop(
                 && let Some(ask) = crate::quality::recheck_request(&res.text)
             {
                 review_rounds += 1;
+                gated_answer = Some(display_text.clone());
+                acted_after_gate = false;
                 session.push_instruction(&ask);
                 session.check_persistence()?;
                 continue;
@@ -1974,6 +1982,8 @@ pub(crate) async fn run_loop(
                 && let Some(ask) = crate::quality::completion_request(&session.messages)
             {
                 completion_rounds += 1;
+                gated_answer = Some(display_text.clone());
+                acted_after_gate = false;
                 session.push_instruction(&ask);
                 session.check_persistence()?;
                 continue;
@@ -1988,10 +1998,18 @@ pub(crate) async fn run_loop(
                     .unwrap_or_default(),
             );
             return Ok(AgentOutcome {
-                text: display_text,
+                text: crate::quality::answer_after_gate(
+                    polaris_tools::tune::on(polaris_tools::tune::KEEP_ANSWER),
+                    acted_after_gate,
+                    gated_answer,
+                    display_text,
+                ),
                 usage: usage_report.usage,
                 usage_report,
             });
+        }
+        if gated_answer.is_some() && res.tool_calls.iter().any(call_requests_mutation) {
+            acted_after_gate = true;
         }
 
         // Before sending the tool results, record this assistant turn

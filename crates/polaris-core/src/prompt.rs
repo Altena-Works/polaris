@@ -135,20 +135,33 @@ impl Profile {
 /// profile comes first and the rules get what is left, so the worst case
 /// stays where it was.
 pub(crate) fn build_system(profile: Profile, constitution: &str, environment: &str) -> String {
-    build_system_with_root(profile, constitution, environment, &root_prompt())
+    build_system_with_root(
+        profile,
+        constitution,
+        environment,
+        &root_prompt(),
+        crate::quality::Gates::from_env().lean,
+        polaris_tools::tune::on(polaris_tools::tune::STOP_WHEN_VERIFIED),
+    )
 }
 
-/// `build_system` with the root rules given, so the switched-on prompt can be
-/// measured without the process environment.
+/// `build_system` with the root rules and the lean flags given, so the
+/// switched-on prompt can be measured without the process environment.
 fn build_system_with_root(
     profile: Profile,
     constitution: &str,
     environment: &str,
     root: &str,
+    lean_on: bool,
+    stop_when_verified: bool,
 ) -> String {
     let lean;
-    let preset = if profile == Profile::Unattended && crate::quality::Gates::from_env().lean {
-        lean = format!("{}\n{}", profile.text(), crate::quality::LEAN_LINE);
+    let preset = if profile == Profile::Unattended && lean_on {
+        lean = format!(
+            "{}\n{}",
+            profile.text(),
+            crate::quality::lean_line(stop_when_verified)
+        );
         lean.as_str()
     } else {
         profile.text()
@@ -423,8 +436,14 @@ mod tests {
     /// within the budget. Off, the same measurement is the pinned one's.
     #[test]
     fn the_prompt_and_schema_switches_on_together_stay_within_the_budget() {
-        let on_system =
-            build_system_with_root(Profile::Default, "", "", &root_prompt_with(true, true));
+        let on_system = build_system_with_root(
+            Profile::Default,
+            "",
+            "",
+            &root_prompt_with(true, true),
+            false,
+            false,
+        );
         let on =
             crate::budget::always_on_tokens(&on_system, &polaris_tools::all_specs_with(true, true));
         assert!(
@@ -432,8 +451,14 @@ mod tests {
             "switched on: {on} tokens, over the {} limit",
             crate::budget::BUDGET_LIMIT
         );
-        let off_system =
-            build_system_with_root(Profile::Default, "", "", &root_prompt_with(true, false));
+        let off_system = build_system_with_root(
+            Profile::Default,
+            "",
+            "",
+            &root_prompt_with(true, false),
+            false,
+            false,
+        );
         let off = crate::budget::always_on_tokens(
             &off_system,
             &polaris_tools::all_specs_with(false, false),
@@ -536,6 +561,46 @@ mod tests {
         );
         let always_on = assemble_always_on(&rules, &env, &[]).with_profile(Profile::Unattended);
         assert!(always_on.tokens() <= crate::budget::BUDGET_LIMIT);
+    }
+
+    /// The lean unattended profile with `stop-when-verified` on, at the same
+    /// worst case as above, stays within the budget. The root turn's three
+    /// extra schemas are not counted here, as in the test above.
+    #[test]
+    fn the_lean_profile_with_the_stop_line_on_stays_within_the_budget() {
+        let rules: String = (0..400).map(|i| format!("rule number {i}\n")).collect();
+        let huge_cwd: String = (0..600).map(|i| format!("/component{i}")).collect();
+        let env = crate::constitution::environment_block(
+            std::path::Path::new(&huge_cwd),
+            std::path::Path::new(&huge_cwd),
+            Some("feat/m1-headless-loop"),
+        );
+        let root = root_prompt_with(true, false);
+        let on_system =
+            build_system_with_root(Profile::Unattended, &rules, &env, &root, true, true);
+        let on = crate::budget::always_on_tokens(
+            &on_system,
+            &polaris_tools::all_specs_with(false, false),
+        );
+        assert!(
+            on <= crate::budget::BUDGET_LIMIT,
+            "switched on: {on} tokens, over the {} limit",
+            crate::budget::BUDGET_LIMIT
+        );
+        let off_system =
+            build_system_with_root(Profile::Unattended, &rules, &env, &root, true, false);
+        assert_ne!(on_system, off_system, "the stop switch measures nothing");
+    }
+
+    /// The stop sentence reaches the prompt only in the lean unattended profile.
+    #[test]
+    fn the_stop_line_is_added_only_to_the_lean_unattended_profile() {
+        let root = root_prompt_with(true, false);
+        let stop = "When your checks pass, finish";
+        let prompt = |profile, lean| build_system_with_root(profile, "", "", &root, lean, true);
+        assert!(prompt(Profile::Unattended, true).contains(stop));
+        assert!(!prompt(Profile::Unattended, false).contains(stop));
+        assert!(!prompt(Profile::Default, true).contains(stop));
     }
 }
 

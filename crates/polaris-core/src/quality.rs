@@ -109,12 +109,83 @@ pub fn recheck_request(answer: &str) -> Option<String> {
 }
 
 pub(crate) fn declares_blocked(answer: &str) -> bool {
+    declares_blocked_with(
+        answer,
+        polaris_tools::tune::on(polaris_tools::tune::BLOCKER_NEGATION),
+    )
+}
+
+/// `declares_blocked` with the negation rule given, so both branches are
+/// testable without the process environment.
+pub(crate) fn declares_blocked_with(answer: &str, negation: bool) -> bool {
     let lowered = answer.to_lowercase();
-    BLOCKED_WORDS.iter().any(|word| lowered.contains(word))
+    if !negation {
+        return BLOCKED_WORDS.iter().any(|word| lowered.contains(word));
+    }
+    BLOCKED_WORDS.iter().any(|word| {
+        lowered
+            .match_indices(word)
+            .any(|(at, _)| !negated(&lowered[..at]))
+    })
+}
+
+/// Words that negate a blocked word when they come within three words before it.
+const NEGATORS: [&str; 11] = [
+    "no", "not", "none", "never", "without", "zero", "0", "isn't", "doesn't", "don't", "didn't",
+];
+
+/// Whether the words just before a blocked word negate it ("no blockers",
+/// "does not exceed"). Only the blocked word's own sentence counts, so
+/// "Did not check. Infeasible." is not negated.
+fn negated(before: &str) -> bool {
+    before[sentence_start(before)..]
+        .split_whitespace()
+        .rev()
+        .take(3)
+        .any(|word| {
+            NEGATORS.contains(&word.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
+        })
+}
+
+/// Byte offset where the sentence that ends `text` begins: just after the last
+/// line break, `.`, `!`, `?` or `;` (a full stop inside a number, as in "1.0",
+/// does not count).
+fn sentence_start(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    text.char_indices()
+        .rev()
+        .find(|&(at, c)| match c {
+            '\n' | '!' | '?' | ';' => true,
+            '.' => !bytes.get(at + 1).is_some_and(u8::is_ascii_digit),
+            _ => false,
+        })
+        .map_or(0, |(at, c)| at + c.len_utf8())
 }
 
 /// The extra unattended-profile line that `lean` adds.
 pub const LEAN_LINE: &str = "- Check your work with throwaway commands or scripts; do not add test files unless the task asks for them.";
+
+/// The sentence `stop-when-verified` appends to the lean line.
+const STOP_LINE: &str = "When your checks pass, finish: do not add changes, formatting or imports the task did not ask for.";
+
+/// `LEAN_LINE`, with `STOP_LINE` after it when `stop_when_verified` is on.
+pub fn lean_line(stop_when_verified: bool) -> String {
+    if stop_when_verified {
+        format!("{LEAN_LINE} {STOP_LINE}")
+    } else {
+        LEAN_LINE.to_owned()
+    }
+}
+
+/// The answer to return after the gates. With `keep` on, when the gated turn
+/// ran no write, edit or bash call (`acted` false), the answer that drew the
+/// last gate (`gated`) stands instead of the answer given after it.
+pub fn answer_after_gate(keep: bool, acted: bool, gated: Option<String>, last: String) -> String {
+    match gated {
+        Some(gated) if keep && !acted => gated,
+        _ => last,
+    }
+}
 
 /// Whether `content` is a message the harness wrote, not the user.
 pub fn is_harness(content: &str) -> bool {
@@ -154,7 +225,10 @@ pub fn review_request(
         parts.push(BLOCKER.to_owned());
     }
     if gates.data && edited_turn(messages).is_some() {
-        let keys = unused_keys(dir);
+        let keys = unused_keys(
+            dir,
+            polaris_tools::tune::on(polaris_tools::tune::DATA_GATE_SCOPE),
+        );
         if !keys.is_empty() {
             parts.push(DATA.replace("{KEYS}", &keys.join(", ")));
         }
@@ -179,11 +253,26 @@ const CODE_EXTENSIONS: [&str; 14] = [
 const MAX_KEYS: usize = 30;
 const MAX_CODE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DATA_BYTES: u64 = 256 * 1024;
+/// Directories the scoped gate does not enter: build output, vendored code,
+/// coverage reports and editor settings.
+const SCOPED_DIRS: [&str; 5] = [".vscode", "dist", "build", "vendor", "coverage"];
+
+/// Whether the scoped gate ignores this JSON file: package and tool
+/// configuration, which names settings rather than the task's data.
+fn scoped_out(name: &str) -> bool {
+    matches!(
+        name,
+        "package.json" | "package-lock.json" | "jsconfig.json" | "composer.json"
+    ) || (name.starts_with("tsconfig") && name.ends_with(".json"))
+        || (name.starts_with(".eslintrc") && name.ends_with(".json"))
+        || name.ends_with(".schema.json")
+}
 
 /// Lowercase identifier keys of the JSON files under `dir` that no code file
 /// there mentions. Keys written in capitals are identifiers of things (an
 /// airport, a product), not fields, and a key starting with `_` is a note.
-pub fn unused_keys(dir: &Path) -> Vec<String> {
+/// `scoped` leaves out configuration JSON and the directories in `SCOPED_DIRS`.
+pub fn unused_keys(dir: &Path, scoped: bool) -> Vec<String> {
     let (mut data, mut code) = (Vec::new(), String::new());
     let mut spent = 0u64;
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
@@ -200,7 +289,9 @@ pub fn unused_keys(dir: &Path) -> Vec<String> {
                 continue;
             }
             if kind.is_dir() {
-                if depth < 4 && !SKIP_DIRS.iter().any(|skip| name == *skip) {
+                let skipped = SKIP_DIRS.iter().any(|skip| name == *skip)
+                    || (scoped && SCOPED_DIRS.iter().any(|skip| name == *skip));
+                if depth < 4 && !skipped {
                     stack.push((file, depth + 1));
                 }
                 continue;
@@ -210,7 +301,10 @@ pub fn unused_keys(dir: &Path) -> Vec<String> {
                 continue;
             }
             match file.extension().and_then(|e| e.to_str()) {
-                Some("json") if meta.len() <= MAX_DATA_BYTES => {
+                Some("json")
+                    if meta.len() <= MAX_DATA_BYTES
+                        && !(scoped && scoped_out(&name.to_string_lossy())) =>
+                {
                     if let Ok(text) = std::fs::read_to_string(&file) {
                         data.push(text);
                     }
@@ -370,7 +464,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            unused_keys(dir.path()),
+            unused_keys(dir.path(), false),
             ["elevation_ft", "turnaround_time_min"]
         );
         std::fs::write(
@@ -378,7 +472,7 @@ mod tests {
             "a['fuel_flow_gph'] + a['turnaround_time_min'] + a['elevation_ft']",
         )
         .unwrap();
-        assert!(unused_keys(dir.path()).is_empty());
+        assert!(unused_keys(dir.path(), false).is_empty());
     }
 
     #[test]
@@ -434,6 +528,83 @@ mod tests {
         assert!(Gates::parse("blocker,data,lean").lean);
         assert!(!Gates::parse("blocker,data").lean);
         assert!(crate::budget::count_tokens(LEAN_LINE) <= 30);
+    }
+
+    #[test]
+    fn the_scoped_data_gate_leaves_configuration_and_build_output_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("plan.json"), r#"{"turnaround_time_min": 25}"#).unwrap();
+        for name in [
+            "package.json",
+            "tsconfig.build.json",
+            ".eslintrc.json",
+            "app.schema.json",
+        ] {
+            std::fs::write(d.join(name), r#"{"config_only_key": 1}"#).unwrap();
+        }
+        for name in [".vscode", "dist", "build", "vendor", "coverage"] {
+            std::fs::create_dir(d.join(name)).unwrap();
+            std::fs::write(d.join(name).join("data.json"), r#"{"nested_build_key": 1}"#).unwrap();
+        }
+        assert_eq!(
+            unused_keys(d, false),
+            ["config_only_key", "nested_build_key", "turnaround_time_min"]
+        );
+        assert_eq!(unused_keys(d, true), ["turnaround_time_min"]);
+    }
+
+    #[test]
+    fn a_negated_blocked_word_is_not_a_declaration_when_negation_is_on() {
+        for negated in [
+            "No blockers.",
+            "The plan does not exceed the limit.",
+            "There are no violations.",
+        ] {
+            assert!(!declares_blocked_with(negated, true), "{negated}");
+            assert!(declares_blocked_with(negated, false), "{negated}");
+        }
+        // Real declarations stay positive, also when the negation word
+        // sits more than three words before the blocked word or in an
+        // earlier sentence.
+        for real in [
+            "All 24 tours are infeasible.",
+            "Operational blocker: the crew is out of duty time.",
+            "The limit cannot be satisfied.",
+            "The plan was not checked. All 24 tours are infeasible.",
+            "Did not check. Infeasible.",
+            "Not checked; infeasible.",
+        ] {
+            assert!(declares_blocked_with(real, true), "{real}");
+        }
+    }
+
+    #[test]
+    fn the_answer_that_drew_a_gate_stands_when_the_gated_turn_changed_nothing() {
+        let gated = Some("Summary of the change.".to_owned());
+        assert_eq!(
+            answer_after_gate(false, false, gated.clone(), "No change needed.".into()),
+            "No change needed."
+        );
+        assert_eq!(
+            answer_after_gate(true, false, gated.clone(), "No change needed.".into()),
+            "Summary of the change."
+        );
+        assert_eq!(
+            answer_after_gate(true, true, gated, "Fixed and re-ran.".into()),
+            "Fixed and re-ran."
+        );
+        assert_eq!(
+            answer_after_gate(true, false, None, "Only answer.".into()),
+            "Only answer."
+        );
+    }
+
+    #[test]
+    fn the_stop_sentence_joins_the_lean_line_only_when_switched_on() {
+        assert_eq!(lean_line(false), LEAN_LINE);
+        let on = lean_line(true);
+        assert!(on.starts_with(LEAN_LINE) && on.ends_with(STOP_LINE), "{on}");
     }
 
     #[test]
