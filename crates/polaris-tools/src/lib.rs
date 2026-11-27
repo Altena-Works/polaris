@@ -22,6 +22,7 @@ pub mod predicate;
 pub mod read;
 mod schema_validate;
 pub mod skill;
+pub mod tune;
 #[cfg(windows)]
 pub mod windows_helper;
 #[cfg(windows)]
