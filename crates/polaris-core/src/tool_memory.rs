@@ -74,6 +74,24 @@ impl ToolMemory {
         judge: Option<&dyn polaris_provider::decision::Decider>,
         query: &str,
     ) -> RetentionReport {
+        self.retain_with(
+            messages,
+            judge,
+            query,
+            polaris_tools::tune::on(polaris_tools::tune::READ_EXCERPT),
+        )
+        .await
+    }
+
+    /// `retain` with `read_excerpt` (`READ_EXCERPT`) given: a `read` result's
+    /// excerpt is the file's outline followed by the start of the range.
+    pub async fn retain_with(
+        &self,
+        messages: &mut [Message],
+        judge: Option<&dyn polaris_provider::decision::Decider>,
+        query: &str,
+        read_excerpt: bool,
+    ) -> RetentionReport {
         let mut report = RetentionReport::default();
         let Some(groups) = completed_groups(messages) else {
             return report;
@@ -111,8 +129,11 @@ impl ToolMemory {
                         continue;
                     }
                 };
-                let excerpt =
-                    crate::error_region::select_judged(judge, query, body, EXCERPT_BYTES).await;
+                let excerpt = if read_excerpt && call.name == "read" {
+                    read_excerpt_text(&call, body, EXCERPT_BYTES)
+                } else {
+                    crate::error_region::select_judged(judge, query, body, EXCERPT_BYTES).await
+                };
                 // The wording was measured on 2026-09-21 and it is not the
                 // lever it looked like. Calling the excerpt "not complete
                 // evidence" and ending with "retrieve missing context before
@@ -141,6 +162,51 @@ impl ToolMemory {
         }
         report
     }
+}
+
+/// The excerpt of a large `read` result under `READ_EXCERPT`: the file's
+/// outline, then the start of the range, within `budget`. A path that cannot
+/// be outlined (missing, denied) leaves only the start of the range.
+fn read_excerpt_text(call: &ToolCall, body: &str, budget: usize) -> String {
+    let outline = call.arguments["path"]
+        .as_str()
+        .and_then(|path| polaris_tools::read::outline(std::path::Path::new(path)).ok())
+        .unwrap_or_default();
+    read_excerpt(&outline, body, budget)
+}
+
+/// The outline takes at most half the budget, so the range always shows.
+fn read_excerpt(outline: &str, body: &str, budget: usize) -> String {
+    let mut out = outline[..prefix_within(outline, budget / 2)].to_string();
+    if !out.is_empty() {
+        out.push_str("The range read follows:\n");
+    }
+    let room = budget.saturating_sub(out.len());
+    out.push_str(&body[..prefix_within(body, room)]);
+    out
+}
+
+/// The longest prefix of `text` within `max` bytes that ends at a line break,
+/// or, when no whole line fits, cut at a character boundary.
+fn prefix_within(text: &str, max: usize) -> usize {
+    if text.len() <= max {
+        return text.len();
+    }
+    let mut end = 0;
+    for (at, _) in text.match_indices('\n') {
+        if at + 1 > max {
+            break;
+        }
+        end = at + 1;
+    }
+    if end > 0 {
+        return end;
+    }
+    let mut cut = max;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
 }
 
 fn completed_groups(messages: &[Message]) -> Option<Vec<Vec<(usize, ToolCall)>>> {
@@ -208,6 +274,108 @@ mod tests {
         fn read<'a>(&'a self, _: &'a str, _: usize, _: usize) -> BoxFuture<'a, io::Result<String>> {
             Box::pin(async { Ok(String::new()) })
         }
+    }
+
+    /// A 400-line source file on disk and its numbered `read` result, which
+    /// is over the 8 KB threshold.
+    fn large_read(dir: &std::path::Path) -> (String, String) {
+        let file = dir.join("lib.rs");
+        let source: String = (1..=400)
+            .map(|i| {
+                if i == 3 {
+                    "pub fn render_report() {\n".to_string()
+                } else {
+                    format!("    let v{i} = {i};\n")
+                }
+            })
+            .collect();
+        std::fs::write(&file, &source).expect("write");
+        let body: String = source
+            .lines()
+            .enumerate()
+            .map(|(i, line)| format!("{}\t{line}\n", i + 1))
+            .collect();
+        assert!(body.len() >= 8192, "premise broken: {}", body.len());
+        (file.display().to_string(), body)
+    }
+
+    async fn retain_one_read(path: &str, body: &str, read_excerpt: bool) -> String {
+        let memory = ToolMemory {
+            backend: Arc::new(Store::default()),
+            mode: RetentionMode::Retrieval,
+            threshold_bytes: 8192,
+        };
+        let call = ToolCall {
+            id: "c0".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({ "path": path }),
+        };
+        let mut messages = vec![
+            Message::user("look at it"),
+            Message::assistant_with_tool_calls("", vec![call]),
+            Message::tool_result("c0", body),
+        ];
+        assert_eq!(
+            memory
+                .retain_with(&mut messages, None, "", read_excerpt)
+                .await
+                .stored,
+            1
+        );
+        messages[2].content.clone()
+    }
+
+    /// `POLARIS_TUNE=read-excerpt`: the excerpt of a large read is the file's
+    /// outline with its line numbers, then the start of the range, so the
+    /// model does not spend a read on the outline before the range.
+    #[tokio::test]
+    async fn a_read_excerpt_is_the_file_outline_then_the_start_of_the_range() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (path, body) = large_read(dir.path());
+        let replacement = retain_one_read(&path, &body, true).await;
+        assert!(
+            replacement.contains(polaris_tools::outline::HEADER),
+            "{replacement}"
+        );
+        assert!(
+            replacement.contains("3\tpub fn render_report() {"),
+            "the outline lost its line number: {replacement}"
+        );
+        assert!(replacement.contains("The range read follows:\n1\t    let v1 = 1;"));
+        assert!(
+            !replacement.contains("400\t"),
+            "past its budget: {replacement}"
+        );
+        assert!(replacement.len() < body.len());
+    }
+
+    /// Off, the excerpt is the judged selection it always was.
+    #[tokio::test]
+    async fn without_the_switch_a_read_excerpt_has_no_outline() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (path, body) = large_read(dir.path());
+        let replacement = retain_one_read(&path, &body, false).await;
+        assert!(
+            !replacement.contains(polaris_tools::outline::HEADER),
+            "{replacement}"
+        );
+    }
+
+    #[test]
+    fn the_outline_takes_at_most_half_the_budget_and_the_range_the_rest() {
+        let outline = "L1\n".repeat(2000);
+        let body = "row\n".repeat(2000);
+        let out = read_excerpt(&outline, &body, 2048);
+        assert!(out.len() <= 2048, "{}", out.len());
+        assert!(out.starts_with("L1\n"), "{out}");
+        assert!(out.contains("The range read follows:\nrow\n"), "{out}");
+        assert!(out.len() > 1500, "the budget is not used: {}", out.len());
+        // Without an outline, the start of the range alone.
+        assert!(read_excerpt("", &body, 2048).starts_with("row\n"));
+        // A first line too long for the room is cut, not dropped.
+        let wide = "€".repeat(1000);
+        let cut = read_excerpt("", &wide, 2048);
+        assert!(cut.len() <= 2048 && cut.len() > 2000, "{}", cut.len());
     }
 
     fn history() -> Vec<Message> {

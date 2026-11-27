@@ -39,15 +39,26 @@ Rules:
 /// apart. Root only; `POLARIS_ECONOMY_DISABLE=batch-guidance` drops it.
 pub(crate) const BATCH_LINE: &str = "- Batch independent reads and searches in one response; keep a change apart from checks that depend on it.\n";
 
+/// The path-discovery rule of `SYSTEM_PROMPT`, and its `POLARIS_TUNE=find-path`
+/// form: one `find` rather than one read per parent level.
+const DISCOVER_LINE: &str =
+    "- Discover unknown paths by reading their parent directory; never guess file contents.\n";
+const FIND_PATH_LINE: &str = "- Find unknown paths with one find command (bash), or by reading their parent directory; never guess file contents.\n";
+
 /// The root rules: `SYSTEM_PROMPT` and, unless switched off, `BATCH_LINE`.
+/// `FIND_PATH_LINE` takes the place of `DISCOVER_LINE` when `find-path` is on.
 pub(crate) fn root_prompt() -> String {
-    root_prompt_with(!polaris_tools::economy::disabled(
-        polaris_tools::economy::BATCH_GUIDANCE,
-    ))
+    root_prompt_with(
+        !polaris_tools::economy::disabled(polaris_tools::economy::BATCH_GUIDANCE),
+        polaris_tools::tune::on(polaris_tools::tune::FIND_PATH),
+    )
 }
 
-fn root_prompt_with(batch: bool) -> String {
+fn root_prompt_with(batch: bool, find_path: bool) -> String {
     let mut s = String::from(SYSTEM_PROMPT);
+    if find_path {
+        s = s.replacen(DISCOVER_LINE, FIND_PATH_LINE, 1);
+    }
     if batch {
         s.push_str(BATCH_LINE);
     }
@@ -124,6 +135,17 @@ impl Profile {
 /// profile comes first and the rules get what is left, so the worst case
 /// stays where it was.
 pub(crate) fn build_system(profile: Profile, constitution: &str, environment: &str) -> String {
+    build_system_with_root(profile, constitution, environment, &root_prompt())
+}
+
+/// `build_system` with the root rules given, so the switched-on prompt can be
+/// measured without the process environment.
+fn build_system_with_root(
+    profile: Profile,
+    constitution: &str,
+    environment: &str,
+    root: &str,
+) -> String {
     let lean;
     let preset = if profile == Profile::Unattended && crate::quality::Gates::from_env().lean {
         lean = format!("{}\n{}", profile.text(), crate::quality::LEAN_LINE);
@@ -140,7 +162,7 @@ pub(crate) fn build_system(profile: Profile, constitution: &str, environment: &s
         (false, false) => format!("{preset}\n{rules}"),
     };
     let environment = crate::constitution::cap(environment, crate::constitution::ENVIRONMENT_LIMIT);
-    let mut s = root_prompt();
+    let mut s = String::from(root);
     if !constitution.is_empty() {
         s.push_str("\n## Project rules\n");
         s.push_str(&constitution);
@@ -376,8 +398,52 @@ mod tests {
         let system = build_system(Profile::Default, "", "");
         assert!(system.contains(BATCH_LINE), "{system}");
         // `POLARIS_ECONOMY_DISABLE=batch-guidance` leaves the rules as they were.
-        assert_eq!(root_prompt_with(true), root);
-        assert_eq!(root_prompt_with(false), SYSTEM_PROMPT);
+        assert_eq!(root_prompt_with(true, false), root);
+        assert_eq!(root_prompt_with(false, false), SYSTEM_PROMPT);
+    }
+
+    /// `POLARIS_TUNE=find-path` swaps the one-read-per-level rule for one
+    /// `find`. Off, the root prompt is the one it was.
+    #[test]
+    fn the_find_path_switch_swaps_the_discovery_line() {
+        let off = root_prompt_with(true, false);
+        assert!(off.contains(DISCOVER_LINE), "{off}");
+        assert!(!off.contains("one find command"), "{off}");
+        let on = root_prompt_with(true, true);
+        assert!(!on.contains("Discover unknown paths"), "{on}");
+        assert!(on.contains(FIND_PATH_LINE), "{on}");
+        assert_eq!(
+            on.len() + DISCOVER_LINE.len(),
+            off.len() + FIND_PATH_LINE.len()
+        );
+        assert!(on.ends_with(BATCH_LINE), "the batching line moved: {on}");
+    }
+
+    /// Every switch that changes the always-on context, on together, stays
+    /// within the budget. Off, the same measurement is the pinned one's.
+    #[test]
+    fn the_prompt_and_schema_switches_on_together_stay_within_the_budget() {
+        let on_system =
+            build_system_with_root(Profile::Default, "", "", &root_prompt_with(true, true));
+        let on =
+            crate::budget::always_on_tokens(&on_system, &polaris_tools::all_specs_with(true, true));
+        assert!(
+            on <= crate::budget::BUDGET_LIMIT,
+            "switched on: {on} tokens, over the {} limit",
+            crate::budget::BUDGET_LIMIT
+        );
+        let off_system =
+            build_system_with_root(Profile::Default, "", "", &root_prompt_with(true, false));
+        let off = crate::budget::always_on_tokens(
+            &off_system,
+            &polaris_tools::all_specs_with(false, false),
+        );
+        assert_ne!(on, off, "the switches measure nothing");
+        assert_eq!(
+            off,
+            assemble_always_on("", "", &[]).tokens(),
+            "the switched-off measurement is not the pinned one"
+        );
     }
 
     #[test]

@@ -1879,6 +1879,7 @@ dependencies = [
  "polaris-provider",
  "polaris-sandbox",
  "polaris-skills",
+ "polaris-tools",
  "ratatui",
  "reqwest 0.12.28",
  "serde",

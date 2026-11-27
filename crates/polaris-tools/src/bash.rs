@@ -9,7 +9,7 @@ use std::path::Path;
 
 use polaris_sandbox::{SandboxPolicy, run_confined};
 
-use crate::ToolError;
+use crate::{ToolError, tune};
 
 /// Cap on the output returned. `grep` and `find` pass through here, so large
 /// output is the normal case, not an exception.
@@ -29,12 +29,7 @@ pub fn run(policy: &SandboxPolicy, command: &str) -> Result<String, ToolError> {
         run_confined(policy, &program, &args, None)?
     };
 
-    let combined = if outcome.stderr.trim().is_empty() {
-        outcome.stdout
-    } else {
-        format!("{}{}", outcome.stdout, outcome.stderr)
-    };
-    let body = truncate(&combined);
+    let body = shape_output(&outcome.stdout, &outcome.stderr, tune::on(tune::BASH_TAIL));
 
     if outcome.status == 0 {
         return Ok(body);
@@ -168,6 +163,64 @@ fn near_miss(body: &str) -> String {
     named.sort();
     named.dedup();
     format!("\n{missing} is missing, but {} exists.", named.join("、"))
+}
+
+/// The body returned for a command's output. Off (the default) is stdout and
+/// stderr joined and cut at the cap, as before. On (`BASH_TAIL`), once the join
+/// exceeds the cap, it keeps the head of stdout, the end of stdout (where a
+/// test summary is printed) and the end of stderr (where a failing run says
+/// why), so the lines printed last are not the ones lost.
+fn shape_output(stdout: &str, stderr: &str, tail: bool) -> String {
+    let stderr = if stderr.trim().is_empty() { "" } else { stderr };
+    if !tail || stdout.len() + stderr.len() <= MAX_OUTPUT_BYTES {
+        return truncate(&format!("{stdout}{stderr}"));
+    }
+    const HEAD: usize = 4 * 1024;
+    const STDOUT_TAIL: usize = 12 * 1024;
+    const STDERR_TAIL: usize = 4 * 1024;
+    let head_end = floor_boundary(stdout, HEAD);
+    let tail_start = ceil_boundary(
+        stdout,
+        stdout.len().saturating_sub(STDOUT_TAIL).max(head_end),
+    );
+    let mut out = stdout[..head_end].to_string();
+    if tail_start > head_end {
+        out.push_str(&format!(
+            "\n[... {} bytes omitted ...]\n",
+            tail_start - head_end
+        ));
+    }
+    out.push_str(&stdout[tail_start..]);
+    if !stderr.is_empty() {
+        let start = ceil_boundary(stderr, stderr.len().saturating_sub(STDERR_TAIL));
+        out.push_str("\nstderr (tail):\n");
+        if start > 0 {
+            out.push_str(&format!("[... {start} bytes omitted ...]\n"));
+        }
+        out.push_str(&stderr[start..]);
+    }
+    out.push_str(&format!(
+        "\n[output exceeded {MAX_OUTPUT_BYTES} bytes and was truncated: the start and end of stdout and the end of stderr are shown. Re-run with a narrower scope if you need more.]"
+    ));
+    out
+}
+
+/// The largest character boundary of `s` that is at most `at`.
+fn floor_boundary(s: &str, at: usize) -> usize {
+    let mut end = at.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// The smallest character boundary of `s` that is at least `at`.
+fn ceil_boundary(s: &str, at: usize) -> usize {
+    let mut start = at.min(s.len());
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    start
 }
 
 /// When the output exceeds the cap, cut it at a character boundary and state
@@ -390,6 +443,60 @@ mod near_miss_tests {
     fn only_a_plain_program_name_is_looked_up() {
         assert_eq!(near_miss("/bin/sh: ../../etc/x: command not found"), "");
         assert_eq!(near_miss("/bin/sh: py thon: command not found"), "");
+    }
+}
+
+#[cfg(test)]
+mod shape_output_tests {
+    use super::{MAX_OUTPUT_BYTES, shape_output};
+
+    /// Head and tail markers sit at the two ends of a stdout over the cap,
+    /// with a long stderr whose last line is the failure reason.
+    fn long_run() -> (String, String) {
+        let stdout = format!("START{}\nSUMMARY: 3 failed", "x".repeat(40_000));
+        let stderr = format!("{}\nerror: the reason", "e".repeat(10_000));
+        (stdout, stderr)
+    }
+
+    #[test]
+    fn with_the_switch_on_the_end_of_stdout_and_of_stderr_survive() {
+        let (stdout, stderr) = long_run();
+        let out = shape_output(&stdout, &stderr, true);
+        assert!(out.len() <= MAX_OUTPUT_BYTES, "over the cap: {}", out.len());
+        assert!(out.starts_with("START"), "the head is lost");
+        assert!(out.contains("SUMMARY: 3 failed"), "stdout's end is lost");
+        assert!(out.contains("bytes omitted"), "no omission marker");
+        assert!(out.contains("\nstderr (tail):\n"), "no stderr label");
+        assert!(out.contains("error: the reason"), "stderr's end is lost");
+        assert!(out.contains("truncated"), "the body does not say so");
+    }
+
+    #[test]
+    fn with_the_switch_off_the_same_output_is_cut_at_the_head_as_before() {
+        let (stdout, stderr) = long_run();
+        let out = shape_output(&stdout, &stderr, false);
+        assert!(out.len() <= MAX_OUTPUT_BYTES + 200, "{}", out.len());
+        assert!(!out.contains("stderr (tail)"), "the tail form leaked");
+        assert!(
+            !out.contains("SUMMARY"),
+            "the end survived with the switch off"
+        );
+        assert!(out.contains("truncated"));
+    }
+
+    #[test]
+    fn output_within_the_cap_is_returned_whole_with_the_switch_on() {
+        assert_eq!(shape_output("ok\n", "warn\n", true), "ok\nwarn\n");
+        assert_eq!(shape_output("ok\n", "  \n", true), "ok\n");
+    }
+
+    #[test]
+    fn a_multibyte_cut_lands_on_a_character_boundary() {
+        // "€" is 3 bytes, so no cut at a fixed byte offset is a boundary here.
+        let stdout = "€".repeat(20_000);
+        let out = shape_output(&stdout, "", true);
+        assert!(out.len() <= MAX_OUTPUT_BYTES, "over the cap: {}", out.len());
+        assert!(out.starts_with('€') && out.contains("bytes omitted"));
     }
 }
 

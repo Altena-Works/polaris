@@ -84,10 +84,16 @@ pub enum ToolError {
 
 /// The list of tools provided at all times.
 pub fn all_specs() -> Vec<ToolSpec> {
+    all_specs_with(tune::on(tune::READ_EXCERPT), tune::on(tune::EDIT_BATCH))
+}
+
+/// `all_specs` for the given tuning switches, so a test can measure the
+/// switched-on schemas without the process environment.
+pub fn all_specs_with(read_excerpt: bool, edit_batch: bool) -> Vec<ToolSpec> {
     vec![
-        read_spec(),
+        read_spec_with(!economy::disabled(economy::OUTLINE), read_excerpt),
         write_spec(),
-        edit_spec(),
+        edit_spec_with(edit_batch),
         bash_spec(),
         skill_spec(),
         spawn_spec(),
@@ -299,20 +305,25 @@ and verification either way."
     }
 }
 
-fn read_spec() -> ToolSpec {
-    read_spec_with(!economy::disabled(economy::OUTLINE))
-}
-
-fn read_spec_with(outline: bool) -> ToolSpec {
+/// `excerpt` (`READ_EXCERPT`): the large-result excerpt carries the outline,
+/// so the sentence that sends the model to `mode=outline` first is dropped.
+fn read_spec_with(outline: bool, excerpt: bool) -> ToolSpec {
     if !outline {
         return legacy_read_spec();
     }
     // Request economy M3 (2026-11-17): the order of reading in one sentence,
     // with "large" as a number, so a layout question costs an outline
     // instead of a body that rides in every later request.
+    let order = if excerpt {
+        ""
+    } else {
+        "Over 8 KB: mode=outline first, then full for ranges you change or cite. "
+    };
     ToolSpec {
         name: "read".into(),
-        description: "Read file lines (offset 0-based, default limit 2000) or list directory entries. Over 8 KB: mode=outline first, then full for ranges you change or cite. Past 20 files or 100 KB: file-reader if available.".into(),
+        description: format!(
+            "Read file lines (offset 0-based, default limit 2000) or list directory entries. {order}Past 20 files or 100 KB: file-reader if available."
+        ),
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
@@ -359,8 +370,10 @@ fn write_spec() -> ToolSpec {
     }
 }
 
-fn edit_spec() -> ToolSpec {
-    ToolSpec {
+/// `batch` (`EDIT_BATCH`) adds `edits`, several {old,new} pairs applied in
+/// order to the same file, all or nothing. Off, the schema is unchanged.
+fn edit_spec_with(batch: bool) -> ToolSpec {
+    let mut spec = ToolSpec {
         name: "edit".into(),
         description: "Replace the one exact match of `old` in an existing file; fails on zero or several matches.".into(),
         parameters: serde_json::json!({
@@ -372,7 +385,28 @@ fn edit_spec() -> ToolSpec {
             },
             "required": ["path", "old", "new"]
         }),
+    };
+    if batch {
+        spec.description = "Replace the one exact match of `old` in an existing file; fails on zero or several matches. Or pass `edits`: several {old,new} pairs applied in order to that file, all or nothing.".into();
+        spec.parameters["properties"]["edits"] = serde_json::json!({
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "old": { "type": "string" },
+                    "new": { "type": "string" }
+                },
+                "required": ["old", "new"]
+            }
+        });
+        spec.parameters["required"] = serde_json::json!(["path"]);
+        spec.parameters["anyOf"] = serde_json::json!([
+            {"required": ["old", "new"]},
+            {"required": ["edits"]}
+        ]);
     }
+    spec
 }
 
 // The tool keeps the name `bash` on Windows so records and approvals stay one
@@ -500,17 +534,74 @@ mod tests {
     #[test]
     fn the_outline_switch_picks_the_read_schema() {
         let mode = |spec: &ToolSpec| spec.parameters["properties"]["mode"].clone();
-        let on = read_spec_with(true);
+        let on = read_spec_with(true, false);
         assert_eq!(mode(&on)["enum"], serde_json::json!(["full", "outline"]));
         assert!(
             on.description.contains("mode=outline"),
             "{}",
             on.description
         );
-        let off = read_spec_with(false);
+        let off = read_spec_with(false, false);
         assert!(mode(&off).is_null(), "{:?}", off.parameters);
         assert!(!off.description.contains("outline"), "{}", off.description);
         assert_eq!(off.description, legacy_read_spec().description);
+    }
+
+    /// `POLARIS_TUNE=read-excerpt` drops the sentence that sends the model to
+    /// `mode=outline` first, because a large result's excerpt now carries
+    /// the outline. The rest of the description is unchanged.
+    #[test]
+    fn the_read_excerpt_switch_drops_the_outline_first_sentence() {
+        let off = read_spec_with(true, false);
+        assert!(
+            off.description.contains("mode=outline first"),
+            "{}",
+            off.description
+        );
+        let on = read_spec_with(true, true);
+        assert!(
+            !on.description.contains("mode=outline first"),
+            "{}",
+            on.description
+        );
+        assert_eq!(
+            on.description,
+            off.description.replace(
+                "Over 8 KB: mode=outline first, then full for ranges you change or cite. ",
+                ""
+            )
+        );
+    }
+
+    /// With `POLARIS_TUNE=edit-batch` off, the edit schema is exactly the one
+    /// it was before the switch existed. On, `edits` is added and `old`/`new`
+    /// stop being unconditionally required.
+    #[test]
+    fn the_edit_batch_switch_adds_edits_and_leaves_the_schema_alone_when_off() {
+        let off = edit_spec_with(false);
+        assert_eq!(
+            off.parameters,
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "old": { "type": "string", "description": "The string before replacement." },
+                    "new": { "type": "string" }
+                },
+                "required": ["path", "old", "new"]
+            })
+        );
+        assert_eq!(
+            off.description,
+            "Replace the one exact match of `old` in an existing file; fails on zero or several matches."
+        );
+        let on = edit_spec_with(true);
+        assert_eq!(
+            on.parameters["properties"]["edits"]["items"]["required"],
+            serde_json::json!(["old", "new"])
+        );
+        assert_eq!(on.parameters["required"], serde_json::json!(["path"]));
+        assert!(on.description.contains("`edits`"), "{}", on.description);
     }
 
     #[test]

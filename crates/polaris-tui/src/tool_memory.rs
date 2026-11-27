@@ -18,6 +18,7 @@ use std::{
 const RAW: &str = "tool-result-raw";
 const CHUNK: &str = "tool-result-chunk";
 const PAYLOAD: usize = 3500;
+const PAYLOAD_TUNED: usize = 12_000;
 
 pub fn configure_tool_memory(
     session: &mut Session,
@@ -741,10 +742,11 @@ impl ToolMemoryBackend for Backend {
             let _lock = self.lock()?;
             let store = self.store()?;
             let record = self.get(&store, id, RAW)?;
+            let payload = page_bytes(polaris_tools::tune::on(polaris_tools::tune::MEMORY_PAGE));
             if target.contains("/bytes/") {
-                bounded_read(&record.text, id, 0, usize::MAX, byte)
+                bounded_read(&record.text, id, 0, usize::MAX, byte, payload)
             } else {
-                bounded_read(&record.text, id, offset, limit, 0)
+                bounded_read(&record.text, id, offset, limit, 0, payload)
             }
         })
     }
@@ -833,12 +835,18 @@ fn floor(text: &str, max: usize) -> usize {
     }
     n
 }
+/// Bytes one `memory://` page may carry. `POLARIS_TUNE=memory-page` raises it.
+fn page_bytes(tuned: bool) -> usize {
+    if tuned { PAYLOAD_TUNED } else { PAYLOAD }
+}
+
 fn bounded_read(
     text: &str,
     id: &str,
     offset: usize,
     limit: usize,
     byte: usize,
+    payload: usize,
 ) -> io::Result<String> {
     if byte > text.len() || !text.is_char_boundary(byte) {
         return Err(io::Error::other("Invalid UTF-8 retrieval offset"));
@@ -858,7 +866,7 @@ fn bounded_read(
             .take(limit)
             .map(str::len)
             .sum::<usize>();
-    let end = floor(text, end_lines.min(start.saturating_add(PAYLOAD)));
+    let end = floor(text, end_lines.min(start.saturating_add(payload)));
     let mut result = text[start..end].to_owned();
     if end < text.len() {
         result.push_str(&format!("\n[Continue: memory://{id}/bytes/{end}]\n"));
@@ -1123,7 +1131,7 @@ mod tests {
         let mut restored = String::new();
         let mut byte = 0;
         loop {
-            let page = bounded_read(&text, &"a".repeat(64), 0, 100, byte).unwrap();
+            let page = bounded_read(&text, &"a".repeat(64), 0, 100, byte, PAYLOAD).unwrap();
             assert!(page.len() <= 4096);
             if let Some((body, continuation)) = page.rsplit_once("\n[Continue: ") {
                 restored.push_str(body);
@@ -1145,11 +1153,31 @@ mod tests {
         }
         assert_eq!(restored, text);
         assert_eq!(
-            bounded_read("one\ntwo\nthree", "id", 1, 1, 0).unwrap(),
+            bounded_read("one\ntwo\nthree", "id", 1, 1, 0, PAYLOAD).unwrap(),
             "two\n\n[Continue: memory://id/bytes/8]\n"
         );
-        assert!(bounded_read("日本", "id", 0, 1, 1).is_err());
-        assert_eq!(bounded_read("one", "id", usize::MAX, 1, 0).unwrap(), "");
+        assert!(bounded_read("日本", "id", 0, 1, 1, PAYLOAD).is_err());
+        assert_eq!(
+            bounded_read("one", "id", usize::MAX, 1, 0, PAYLOAD).unwrap(),
+            ""
+        );
+    }
+
+    /// `POLARIS_TUNE=memory-page`: one page carries 12,000 bytes; off, 3,500.
+    #[test]
+    fn a_page_carries_12000_bytes_only_when_the_switch_is_on() {
+        assert_eq!(page_bytes(false), 3_500);
+        assert_eq!(page_bytes(true), 12_000);
+        let text = "a".repeat(20_000);
+        for (tuned, expect) in [(false, 3_500), (true, 12_000)] {
+            let page = bounded_read(&text, "id", 0, 1, 0, page_bytes(tuned)).unwrap();
+            let body = page.split("\n[Continue").next().unwrap();
+            assert_eq!(body.len(), expect, "tuned={tuned}");
+            assert!(
+                page.contains("[Continue: memory://id/bytes/"),
+                "tuned={tuned}"
+            );
+        }
     }
 
     #[tokio::test]

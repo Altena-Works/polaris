@@ -3262,6 +3262,9 @@ fn tool_economy(item: &str) -> bool {
     std::env::var("POLARIS_TOOL_ECONOMY").is_ok_and(|v| v.split(',').any(|s| s.trim() == item))
 }
 
+/// Refusal for `edits` (EDIT_BATCH) where the file cannot be read here.
+const EDITS_NEED_LOCAL_READ: &str = "edits needs the file read in this process, which this boundary does not allow; send one edit per call";
+
 /// Spec M1 (2026-11-17): an `edit` returns its edited lines unless switched
 /// off with `POLARIS_ECONOMY_DISABLE=edit-excerpt`; never on the isolated path
 /// and never for a path `read` refuses.
@@ -3453,12 +3456,22 @@ async fn dispatch_controlled(
                 Some(p) => p,
                 None => break 'edit Err("path is missing".to_string()),
             };
+            // EDIT_BATCH: `edits` takes the place of old and new. Off, it is not read.
+            let batch = match polaris_tools::edit::batch_from(
+                &call.arguments,
+                polaris_tools::tune::on(polaris_tools::tune::EDIT_BATCH),
+            ) {
+                Ok(batch) => batch,
+                Err(reason) => break 'edit Err(reason),
+            };
             let old = match call.arguments["old"].as_str() {
                 Some(o) => o,
+                None if batch.is_some() => "",
                 None => break 'edit Err("old is missing".to_string()),
             };
             let new = match call.arguments["new"].as_str() {
                 Some(n) => n,
+                None if batch.is_some() => "",
                 None => break 'edit Err("new is missing".to_string()),
             };
             let path = Path::new(path);
@@ -3472,6 +3485,9 @@ async fn dispatch_controlled(
             }
             check_event_delivery(events.as_ref()).map_err(|error| error.to_string())?;
             if let Some(port) = owned_port {
+                if batch.is_some() {
+                    break 'edit Err(EDITS_NEED_LOCAL_READ.to_string());
+                }
                 break 'edit owned_mutation(
                     port,
                     ctx.sandbox,
@@ -3485,16 +3501,35 @@ async fn dispatch_controlled(
                 )
                 .await;
             }
+            let isolated = ctx.sandbox.isolated_boundary().is_some();
+            if let Some(pairs) = batch {
+                if isolated {
+                    break 'edit Err(EDITS_NEED_LOCAL_READ.to_string());
+                }
+                let result = polaris_tools::edit::edit_batch(ctx.sandbox, ctx.helper, path, &pairs)
+                    .map_err(|e| e.to_string());
+                if let Ok(done) = &result {
+                    pending_diff = Some(crate::events::compute_diff(&done.before, &done.after));
+                }
+                break 'edit result.map(|done| done.message);
+            }
             // The same denial rule as the write diff above: never read what `read` refuses.
             let before = edit_excerpt_wanted(
-                ctx.sandbox.isolated_boundary().is_some(),
+                isolated,
                 path,
                 polaris_tools::economy::disabled(polaris_tools::economy::EDIT_EXCERPT),
             )
             .then(|| std::fs::read_to_string(path).ok())
             .flatten();
-            let result = polaris_tools::edit::edit(ctx.sandbox, ctx.helper, path, old, new)
-                .map_err(|e| e.to_string());
+            // EDIT_HINT reads the file for its candidates only where the excerpt may read it.
+            let hint = edit_excerpt_wanted(
+                isolated,
+                path,
+                !polaris_tools::tune::on(polaris_tools::tune::EDIT_HINT),
+            );
+            let result =
+                polaris_tools::edit::edit_hinted(ctx.sandbox, ctx.helper, path, old, new, hint)
+                    .map_err(|e| e.to_string());
             if result.is_ok() {
                 pending_diff = Some(crate::events::compute_diff(old, new));
             }

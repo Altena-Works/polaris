@@ -101,6 +101,15 @@ pub fn outline(path: &Path) -> Result<String, ToolError> {
     }
 }
 
+/// The text of a file as `read` admits it, for an edit that checks its own
+/// match against the file. A directory is not a file here.
+pub fn text_for_edit(path: &Path) -> Result<String, ToolError> {
+    match admit(path, false)? {
+        Admitted::Text(body) => Ok(body),
+        Admitted::Directory => Err(ToolError::NotAFile(path.display().to_string())),
+    }
+}
+
 /// What a path admitted for reading turned out to be.
 enum Admitted {
     Directory,
@@ -336,10 +345,21 @@ mod windows_admission {
 }
 
 fn missing_path_error(error: std::io::Error) -> ToolError {
+    missing_path_error_with(error, crate::tune::on(crate::tune::FIND_PATH))
+}
+
+/// The not-found hint names the search that finds a path in one round trip
+/// (`find_path`, `POLARIS_TUNE=find-path`) or the older one-level-per-read.
+fn missing_path_error_with(error: std::io::Error, find_path: bool) -> ToolError {
     if error.kind() == std::io::ErrorKind::NotFound {
+        let hint = if find_path {
+            "use one find command (bash) or read the parent directory to discover available files"
+        } else {
+            "read an existing parent directory to discover available files"
+        };
         return ToolError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            format!("{error}; read an existing parent directory to discover available files"),
+            format!("{error}; {hint}"),
         ));
     }
     ToolError::Io(error)
@@ -680,6 +700,31 @@ mod tests {
 
         let err = read(&link, 0, 100).expect_err("should be denied");
         assert!(matches!(err, ToolError::PathDenied(_)));
+    }
+
+    /// `POLARIS_TUNE=find-path` names one `find` as the way to locate a
+    /// path, instead of one read per parent level. Off keeps the old text.
+    #[test]
+    fn the_not_found_hint_names_one_find_only_when_the_switch_is_on() {
+        let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        let on = missing_path_error_with(missing(), true).to_string();
+        assert!(on.contains("use one find command (bash)"), "{on}");
+        assert!(
+            !on.contains("read an existing parent directory to discover"),
+            "{on}"
+        );
+        let off = missing_path_error_with(missing(), false).to_string();
+        assert!(
+            off.contains("read an existing parent directory to discover"),
+            "{off}"
+        );
+        assert!(!off.contains("find command"), "{off}");
+        // Only a not-found error gets the hint; anything else passes through.
+        let other = missing_path_error_with(
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            true,
+        );
+        assert!(!other.to_string().contains("find command"), "{other}");
     }
 
     #[test]
