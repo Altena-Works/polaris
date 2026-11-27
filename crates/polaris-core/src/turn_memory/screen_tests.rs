@@ -445,20 +445,26 @@ async fn what_the_memory_holds_is_gated_again_when_it_is_quoted_and_as_it_enters
 fn the_finished_line_cites_its_chunks_and_the_files_it_may_name_and_leaves_through_the_gate() {
     let text = "Look at config/.env, src/app.rs and config/app.toml.";
     assert_eq!(
-        cited(format!("topic=x; did=used {LEAK}"), &(3..5), text),
+        cited(format!("topic=x; did=used {LEAK}"), &(3..5), text, true),
         "topic=x; did=used [REDACTED]; src=c3-c4; at=config/app.toml|src/app.rs"
     );
-    assert_eq!(cited("asked=a".into(), &(7..8), ""), "asked=a; src=c7");
-    assert_eq!(cited("asked=a".into(), &(0..0), "no paths here"), "asked=a");
+    assert_eq!(
+        cited("asked=a".into(), &(7..8), "", true),
+        "asked=a; src=c7"
+    );
+    assert_eq!(
+        cited("asked=a".into(), &(0..0), "no paths here", true),
+        "asked=a"
+    );
     // A path runs to 200 characters at most.
     let long = format!("{}x", "a/".repeat(150));
-    let line = cited("asked=a".into(), &(0..1), &long);
+    let line = cited("asked=a".into(), &(0..1), &long, true);
     assert_eq!(
         field(&line, "at").expect("names the file").chars().count(),
         200
     );
     // Nothing but a secret is left as the mark that something was there.
-    assert_eq!(cited(GITHUB.into(), &(0..0), ""), WITHHELD);
+    assert_eq!(cited(GITHUB.into(), &(0..0), "", true), WITHHELD);
 }
 
 #[tokio::test]
