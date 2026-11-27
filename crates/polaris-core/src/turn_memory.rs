@@ -134,6 +134,9 @@ const CORRECTION_WORDS: &[&str] = &[
     "keep going",
     "続けて",
 ];
+/// A correction or "continue" routes a turn (R1) only in an input this short,
+/// in characters: a long task prompt that contains one of those words is a request.
+const CORRECTION_CHARS: usize = 80;
 
 /// The recall switches of the Codex-comparison tuning (`tune`), read once per
 /// recall. `Default` is all off: the behaviour without POLARIS_TUNE.
@@ -1217,18 +1220,45 @@ impl TurnMemory {
             .into_iter()
             .enumerate()
             .collect();
+        // Under DICT_CAP a dictionary line is left out when its ledger line is
+        // quoted as a chunk. If that chunk was refused for the allowance after
+        // all, the dictionary and the chunks are quoted again with no line left out.
+        let (deduped, complete) =
+            self.quote_tail(quote.clone(), input, found.clone(), sw, sw.dict_cap);
+        let quote = if complete {
+            deduped
+        } else {
+            self.quote_tail(quote, input, found, sw, false).0
+        };
+        let message = (!quote.lines.is_empty()).then(|| recalled(&quote.lines));
+        (message, quote.report)
+    }
+
+    /// The dictionary section and then the chunks, added to `quote`. With
+    /// `dedupe`, a dictionary line whose ledger line is among `found` is left
+    /// out; the flag is false when such a line's chunk was not quoted.
+    fn quote_tail(
+        &self,
+        mut quote: Quote,
+        input: &str,
+        found: Vec<(usize, &Chunk)>,
+        sw: Switches,
+        dedupe: bool,
+    ) -> (Quote, bool) {
         let cap = if sw.dict_cap { DICT_TOKENS } else { usize::MAX };
+        let mut left_out = Vec::new();
         for (term, occurrences) in &self.dictionary {
             if !input.contains(term.as_str()) {
                 continue;
             }
             for (turn, sentence) in occurrences {
                 // A line that is quoted as a chunk below is not quoted twice.
-                if sw.dict_cap
+                if dedupe
                     && found
                         .iter()
                         .any(|(_, chunk)| chunk.origin == Origin::Line && chunk.text == *sentence)
                 {
+                    left_out.push(sentence.as_str());
                     continue;
                 }
                 if !quote.push_capped(
@@ -1240,9 +1270,20 @@ impl TurnMemory {
                 }
             }
         }
+        let texts: HashMap<usize, &str> = found
+            .iter()
+            .filter(|(_, chunk)| chunk.origin == Origin::Line)
+            .map(|&(_, chunk)| (chunk.id, chunk.text.as_str()))
+            .collect();
         quote_chunks(&mut quote, found, sw.compact);
-        let message = (!quote.lines.is_empty()).then(|| recalled(&quote.lines));
-        (message, quote.report)
+        let quoted: HashSet<&str> = quote
+            .report
+            .chunks
+            .iter()
+            .filter_map(|(_, id)| texts.get(id).copied())
+            .collect();
+        let complete = left_out.iter().all(|sentence| quoted.contains(sentence));
+        (quote, complete)
     }
 
     /// Whether every past user and assistant chunk is still in the log and
@@ -1313,16 +1354,22 @@ fn quote_chunks(quote: &mut Quote, mut found: Vec<(usize, &Chunk)>, compact: boo
     }
     let mut heading = None;
     for (rank, chunk) in found {
-        if compact && heading != Some(chunk.turn) {
-            if !quote.push(format!("T{}", chunk.turn), Section::Chunks) {
-                continue;
-            }
-            heading = Some(chunk.turn);
+        // A heading stays only with a chunk under it: a chunk the allowance or
+        // the gate refuses takes the heading pushed for it back out.
+        let before = quote.snapshot();
+        if compact
+            && heading != Some(chunk.turn)
+            && !quote.push(format!("T{}", chunk.turn), Section::Chunks)
+        {
+            continue;
         }
-        let before = quote.lines.len();
+        let lines = quote.lines.len();
         quote.push(chunk_line(chunk, compact), Section::Chunks);
-        if quote.lines.len() > before {
+        if quote.lines.len() > lines {
             quote.report.chunks.push((rank, chunk.id));
+            heading = Some(chunk.turn);
+        } else {
+            quote.restore(before);
         }
     }
 }
@@ -1340,7 +1387,7 @@ enum Section {
 
 /// What one recall quoted: the tokens of each section (by `Section as usize`),
 /// and each chunk quoted with its rank among the chunks found.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RecallReport {
     tokens: [usize; 5],
     chunks: Vec<(usize, usize)>,
@@ -1349,7 +1396,7 @@ struct RecallReport {
 }
 
 /// The lines of one quotation, within the allowance.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Quote {
     lines: Vec<String>,
     used: usize,
@@ -1361,6 +1408,22 @@ impl Quote {
     /// spent. A line the gate drops is not quoted, and costs nothing.
     fn push(&mut self, line: String, section: Section) -> bool {
         self.push_capped(line, section, usize::MAX)
+    }
+
+    /// The state `restore` returns to: the lines, the allowance spent, and the
+    /// chunk tokens.
+    fn snapshot(&self) -> (usize, usize, usize) {
+        (
+            self.lines.len(),
+            self.used,
+            self.report.tokens[Section::Chunks as usize],
+        )
+    }
+
+    fn restore(&mut self, (lines, used, chunk_tokens): (usize, usize, usize)) {
+        self.lines.truncate(lines);
+        self.used = used;
+        self.report.tokens[Section::Chunks as usize] = chunk_tokens;
     }
 
     /// `push`, and also false once `section` would pass `cap` tokens.
@@ -1864,13 +1927,17 @@ fn keep_head(text: &str, limit: usize) -> String {
 
 /// The route of a root turn from its input text (generic words only). `fits`
 /// says all the past text fits the allowance; `names_term` says the input
-/// names a dictionary term. Approvals, corrections and "continue" take R1; a
+/// names a dictionary term. Approvals take R1, and so do corrections and
+/// "continue" in an input of at most CORRECTION_CHARS characters; a
 /// back-reference takes R2; everything else R3.
 fn route_of(input: &str, fits: bool, names_term: bool) -> Route {
     let lower = input.to_lowercase();
     if fits {
         Route::All
-    } else if is_approval(input) || CORRECTION_WORDS.iter().any(|word| lower.contains(word)) {
+    } else if is_approval(input)
+        || (input.chars().count() <= CORRECTION_CHARS
+            && CORRECTION_WORDS.iter().any(|word| lower.contains(word)))
+    {
         Route::Last
     } else if names_term || BACK_WORDS.iter().any(|word| lower.contains(word)) {
         Route::Back
@@ -2012,12 +2079,17 @@ fn candidates_in(text: &str, ids: bool) -> Vec<(String, Kind)> {
     let id_rule = IDS.get_or_init(|| {
         regex::Regex::new(r"\b[A-Za-z0-9-]*[0-9][A-Za-z0-9-]*\b").expect("rule compiles")
     });
-    let mut rules: Vec<(&regex::Regex, Kind)> =
-        rules.iter().map(|(rule, kind)| (rule, *kind)).collect();
-    if ids {
-        rules.push((id_rule, Kind::Identifier));
-    }
-    let mut seen = HashMap::new();
+    let mut seen: HashMap<String, Kind> = HashMap::new();
+    let mut take = |term: &str, kind: Kind| {
+        if term.chars().count() < 3
+            || seen.contains_key(term)
+            || secret.is_match(term)
+            || !matches!(screen_for_memory(term), FilterResult::Keep(_))
+        {
+            return;
+        }
+        seen.entry(term.to_owned()).or_insert(kind);
+    };
     for (rule, kind) in rules {
         for found in rule.captures_iter(text) {
             let term = found
@@ -2025,19 +2097,31 @@ fn candidates_in(text: &str, ids: bool) -> Vec<(String, Kind)> {
                 .or_else(|| found.get(0))
                 .map(|m| m.as_str().trim())
                 .unwrap_or("");
-            if term.chars().count() < 3
-                || seen.contains_key(term)
-                || secret.is_match(term)
-                || !matches!(screen_for_memory(term), FilterResult::Keep(_))
-            {
-                continue;
-            }
-            seen.entry(term.to_owned()).or_insert(kind);
+            take(term, *kind);
+        }
+    }
+    if ids {
+        for id in id_rule
+            .find_iter(text)
+            .map(|m| m.as_str())
+            .filter(|id| is_id(id))
+        {
+            take(id, Kind::Identifier);
         }
     }
     let mut out: Vec<(String, Kind)> = seen.into_iter().collect();
     out.sort();
     out
+}
+
+/// Whether an ID that DICT_CAP admits is kept: four characters or more, and not
+/// a ledger citation (`c3`, `c3-c5`) or a date, which hold digits too.
+fn is_id(term: &str) -> bool {
+    static NOT_ID: OnceLock<regex::Regex> = OnceLock::new();
+    let not_id = NOT_ID.get_or_init(|| {
+        regex::Regex::new(r"^(?:c\d+(?:-c\d+)?|\d{4}-\d{2}-\d{2})$").expect("rule compiles")
+    });
+    term.chars().count() >= 4 && !not_id.is_match(term)
 }
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -3278,6 +3362,9 @@ mod tests {
             !without.iter().any(|term| term == "R017" || term == "8443"),
             "{without:?}"
         );
+        // Ledger citations and dates hold digits but are not IDs.
+        let cited = names(candidates_in("src=c3-c4 on 2026-11-28, see c12", true));
+        assert!(cited.is_empty(), "{cited:?}");
     }
 
     #[tokio::test]
@@ -3338,6 +3425,9 @@ mod tests {
         assert_eq!(route_of("Summarize the notes", false, false), Route::Plain);
         assert_eq!(route_of("Summarize the notes", true, false), Route::All);
         assert_eq!(route_of("ok", true, true), Route::All, "R0 comes first");
+        // A long task prompt that contains "continue" is a request, not a correction.
+        let long = "Please continue the migration plan we agreed on for the billing service next week, then report back";
+        assert_eq!(route_of(long, false, false), Route::Plain);
     }
 
     #[tokio::test]
@@ -3428,6 +3518,71 @@ mod tests {
         let on: serde_json::Value =
             serde_json::from_str(&recall_record(1, &report, WriterStats::default(), None)).unwrap();
         assert_eq!(on["route"], "R2");
+    }
+
+    #[test]
+    fn a_compact_turn_heading_is_kept_only_with_a_chunk_under_it() {
+        let chunk = logged(0, 2, Origin::User, &filler(300));
+        let heading = crate::budget::count_tokens("T2");
+        let mut quote = Quote {
+            used: RECALL_TOKENS - heading,
+            ..Quote::default()
+        };
+        quote_chunks(&mut quote, vec![(0, &chunk)], true);
+        assert!(quote.lines.is_empty(), "{:?}", quote.lines);
+        assert_eq!(quote.used, RECALL_TOKENS - heading);
+    }
+
+    #[test]
+    fn a_dictionary_line_is_left_out_only_while_its_chunk_is_quoted() {
+        let sentence = "alpha line about the release";
+        let mut memory = TurnMemory::default();
+        memory
+            .dictionary
+            .insert("alpha".to_owned(), vec![(3, sentence.to_owned())]);
+        let x = logged(0, 1, Origin::Assistant, &filler(120));
+        let y = logged(1, 2, Origin::Assistant, &filler(120));
+        let line = logged(2, 3, Origin::Line, sentence);
+        let cost = |chunk: &Chunk| crate::budget::count_tokens(&chunk_line(chunk, false));
+        let (x_cost, y_cost, line_cost) = (cost(&x), cost(&y), cost(&line));
+        let found = vec![(0, &x), (1, &y), (2, &line)];
+        let dict = switched(|sw| sw.dict_cap = true);
+        // One token short of the three chunks together: the line's own chunk is
+        // the one refused once its dictionary line is left out.
+        let tight = || Quote {
+            used: RECALL_TOKENS - (x_cost + y_cost + line_cost - 1),
+            ..Quote::default()
+        };
+        let (quote, complete) = memory.quote_tail(tight(), "alpha", found.clone(), dict, true);
+        assert!(!complete);
+        assert!(
+            !quote.lines.iter().any(|l| l.starts_with("- `alpha`")),
+            "{:?}",
+            quote.lines
+        );
+        // Quoted in full, the dictionary line is there and the search says nothing more.
+        let (quote, complete) = memory.quote_tail(tight(), "alpha", found.clone(), dict, false);
+        assert!(complete);
+        assert!(
+            quote
+                .lines
+                .iter()
+                .any(|l| l == "- `alpha` (turn 3): alpha line about the release"),
+            "{:?}",
+            quote.lines
+        );
+        // With room for everything, the line is quoted once, as a chunk.
+        let (quote, complete) = memory.quote_tail(Quote::default(), "alpha", found, dict, true);
+        assert!(complete);
+        assert!(!quote.lines.iter().any(|l| l.starts_with("- `alpha`")));
+        assert_eq!(
+            quote
+                .lines
+                .iter()
+                .filter(|l| l.contains("alpha line about the release"))
+                .count(),
+            1
+        );
     }
 }
 
