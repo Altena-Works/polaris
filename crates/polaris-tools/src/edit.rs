@@ -109,7 +109,13 @@ pub fn batch_from(
         Some(edits) if enabled && !edits.is_null() => edits,
         _ => return Ok(None),
     };
-    if arguments.get("old").is_some() || arguments.get("new").is_some() {
+    // Models fill every field of the schema, so an empty string or array
+    // stands for a field they did not mean to pass.
+    let given = |key: &str| arguments[key].as_str().is_some_and(|s| !s.is_empty());
+    if edits.as_array().is_some_and(|items| items.is_empty()) && given("old") {
+        return Ok(None);
+    }
+    if given("old") || given("new") {
         return Err("pass either old and new, or edits, not both".to_string());
     }
     let items = edits
@@ -513,6 +519,16 @@ mod batch_and_hint_tests {
         assert_eq!(batch_from(&batch, true), Ok(Some(pairs(&[("a", "b")]))));
         assert_eq!(batch_from(&batch, false), Ok(None));
         let single = serde_json::json!({"path": "f", "old": "a", "new": "b"});
+        assert_eq!(batch_from(&single, true), Ok(None));
+    }
+
+    /// gpt-6.2-sol sent `"old": "", "new": ""` beside `edits` on every batch
+    /// call, and `"edits": []` would be the same filler on a single edit.
+    #[test]
+    fn empty_filler_fields_are_not_values() {
+        let batch = serde_json::json!({"path": "f", "old": "", "new": "", "edits": [{"old": "a", "new": "b"}]});
+        assert_eq!(batch_from(&batch, true), Ok(Some(pairs(&[("a", "b")]))));
+        let single = serde_json::json!({"path": "f", "old": "a", "new": "", "edits": []});
         assert_eq!(batch_from(&single, true), Ok(None));
     }
 
